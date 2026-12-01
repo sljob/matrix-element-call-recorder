@@ -1,0 +1,171 @@
+# ==========================================================================
+#  Matrix Element Call Recorder - файл ответов (nginx edition 3.4.1-rc8)
+#
+#  Это единственное место, где задаются параметры установки. Настройки
+#  конкретного сервера в скриптах не зашиты.
+#
+#  Правила:
+#    * одна строка = KEY=VALUE или комментарий (#);
+#    * значение можно брать в кавычки; текст после закрывающей кавычки
+#      должен начинаться с # - это комментарий;
+#    * ${ДРУГОЙ_КЛЮЧ} подставляется, если этот ключ задан выше;
+#    * пароли ботов - ОТДЕЛЬНЫМИ файлами 0600 в RECORDER_BOT_PASSWORD_DIR (см. блок "бот записи");
+#      в этом файле паролей быть не должно. Токены образы не возвращаются.
+#
+#  Файл ответов - не место для вывода команд. Если в него попал лог,
+#  установщик остановится и назовёт номер строки.
+# ==========================================================================
+
+# --- что ставим -----------------------------------------------------------
+# auto    - full, если образы контроллера и портала есть локально, иначе gateway
+# gateway - шлюз, статика кнопки и модуль Element Web. Без контроллера и бота.
+# full    - всё выше + контроллер, портал, публикатор, воркеры
+INSTALL_PROFILE="full"
+
+# ru | en - язык сообщений установщика и интерфейса кнопки
+INSTALL_LANGUAGE="ru"
+
+# --- обязательные параметры ------------------------------------------------
+# Публичный домен, на котором открыт Element Web.
+# "auto" - взять из настроек контейнера Element Web.
+DOMAIN="auto"
+
+# Сеть docker, где живут Element Web и Synapse.
+# "auto" - сеть контейнера Element Web (проверяется, что в ней виден Synapse).
+DOCKER_ADDONS_NETWORK="auto"
+
+# --- каталоги (абсолютные пути) -------------------------------------------
+PLUGIN_DIR="/opt/recorder-plugin"
+# Готовые записи. "auto" - <PLUGIN_DIR>/public
+RECORDINGS_DIR="auto"
+# Профиль браузера бота: здесь лежат его E2EE-ключи. НЕ удалять при обновлении.
+# "auto" - <PLUGIN_DIR>/profile-recorder
+RECORDER_BOT_PROFILE_DIR="auto"
+# existing - использовать существующий профиль (рекомендуется при обновлении)
+# new      - начать с чистого профиля (новый набор E2EE-ключей)
+RECORDER_PROFILE_MODE="existing"
+
+# --- HTTPS -----------------------------------------------------------------
+# CA, которым подписан сертификат сервера (для самоподписанного контура).
+# Путь на ХОСТЕ. "auto" - плагин сам ищет CA (*ca*.crt / *ca*.pem) в /matrix, /opt,
+# /etc/nginx и рядом с PLUGIN_DIR; не нашёл - предупреждение (для публичного
+# сертификата это нормально). Явный путь обязан существовать.
+TLS_CA_FILE="auto"
+# SPKI-пин Chromium для самоподписанного сертификата: "auto" или base64-хэш.
+# Посчитать: openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin \
+#   -outform der | openssl dgst -sha256 -binary | openssl base64
+CHROMIUM_SPKI_HASH="auto"
+
+# --- контейнеры стека ------------------------------------------------------
+# "auto" - найти по образу. Если найдено неверно, укажите имя явно.
+ELEMENT_WEB_CONTAINER="auto"
+ELEMENT_CALL_CONTAINER="auto"
+SYNAPSE_CONTAINER="auto"
+
+# --- порты на 127.0.0.1 ----------------------------------------------------
+STANDALONE_PORT="18085"    # шлюз плагина (наружу отдаёт ваш nginx)
+CONTROLLER_PORT="8765"     # контроллер записи
+PORTAL_PORT="8899"         # портал записей
+WORKER_PORT="8788"         # воркер (сеть хоста)
+
+# --- модуль кнопки записи в Element Web ------------------------------------
+# Каталог на ХОСТЕ, который монтируется в контейнер Element Web как /modules:ro.
+# "auto" - <PLUGIN_DIR>/element-modules. Модуль лежит на хосте и переживает
+# пересоздание/обновление контейнера Element (в его compose.json появляется
+# правило <этот каталог>:/modules:ro). Действует, только если Element Web
+# управляется docker compose и nginx контейнера отдаёт /modules через alias /modules.
+ELEMENT_MODULES_HOST_DIR="auto"
+# false - как в старых версиях: положить модуль docker cp внутрь контейнера
+# (исчезнет при пересоздании контейнера).
+ELEMENT_MODULE_PERSIST="true"
+
+# --- внешний nginx ---------------------------------------------------------
+# standalone - плагин поднимает свой контейнер на STANDALONE_PORT,
+#              вы включаете includes/recorder.front.inc в свой server{}
+# external   - то же самое, но установщик готовит include отдельным файлом
+NGINX_MODE="standalone"
+
+# --- endpoint'ы ------------------------------------------------------------
+# "auto" - вычислить из docker. Задавать явно нужно, если автоопределение
+# даёт адрес, недоступный нужному контейнеру.
+#
+# Как контейнеры плагина видят Synapse (имя контейнера или IP в сети docker):
+SYNAPSE_INTERNAL_URL="auto"
+# Как воркер видит Synapse. Воркер в сети хоста, поэтому нужен опубликованный
+# порт: "auto" -> http://127.0.0.1:<published 8008>.
+SYNAPSE_HOST_URL="auto"
+# Как воркер видит LiveKit, host:port без схемы. "auto" - опубликованный 7880.
+LK_INTERNAL_URL="auto"
+# Как воркер видит Element Call. "auto" - опубликованный порт контейнера.
+ELEMENT_CALL_URL="auto"
+# Как контроллер видит воркер. "auto" - шлюз сети + WORKER_PORT.
+RECORDER_URL="auto"
+
+# --- образы ----------------------------------------------------------------
+# auto    - local, если образ есть; иначе сборка из src/; иначе остановка
+# local   - только уже существующие образы, ничего не собирать и не тянуть
+# build   - собрать из src/ (Dockerfile входит в пакет)
+# pull    - только явные ссылки с @sha256
+# archive - загрузить .tar из IMAGE_ARCHIVE
+IMAGE_SOURCE="local"
+# Каталог с образами в формате .tar (для сервера без доступа к реестру).
+IMAGE_ARCHIVE="auto"
+# Конкретные образы. Пусто/auto - найти или собрать recorder-plugin/<роль>:<версия>.
+NGINX_IMAGE="auto"
+CONTROLLER_IMAGE="auto"
+PORTAL_IMAGE="auto"
+PUBLISHER_IMAGE="auto"
+RECORDER_IMAGE="auto"
+
+# --- бот записи ----------------------------------------------------------
+# Сколько комнат могут записываться ОДНОВРЕМЕННО. Каждому воркеру - свой контейнер, свой
+# аккаунт, свой X-дисплей и Pulse. На стенде: 3.
+RECORDER_BOT_COUNT="3"
+# Аккаунты ботов по поряядку. Локальные части без @ и домена, через запятую. Аккаунты должны УЖЕ существовать в Synapse.
+RECORDER_BOT_USERS="recorder,recorder2,recorder3"
+
+# ПАРОЛИ: один файл 0600 на аккаунт, НЕ в этом файле. Порядок файлов = поряядок RECORDER_BOT_USERS.
+#   install -m 700 -d /root/recorder-secrets
+#   for i in 1 2 3; do install -m 600 /dev/null /root/recorder-secrets/bot-$i.password; nano /root/recorder-secrets/bot-$i.password; done
+# Если боты уже работали в монолите или Traefik-плагине - пароли найдёт автоматически:
+#   bash install.sh --import-secrets answers.env
+RECORDER_BOT_PASSWORD_DIR="/root/recorder-secrets"
+# Алььернатива (пусто = не используется). Только ОДИН источник из трёх!
+RECORDER_BOT_PASSWORD_FILES=""
+RECORDER_BOT_PASSWORDS=""
+RECORDER_BOT_PASSWORDS_JSON=""
+# Файл ответов старой установки для --import-secrets (если автопоиск не нашёл).
+RECORDER_LEGACY_ANSWERS=""
+
+# --- параметры записи ------------------------------------------------------
+RECORD_RESOLUTION="1280x720"
+RECORD_FRAMERATE="25"
+RECORD_VIDEO_BITRATE="2500k"
+RECORD_AUDIO_BITRATE="128k"
+# Кто может начать запись / смотреть архив (уровень власти в комнате Matrix).
+RECORDING_MIN_POWER_LEVEL="50"
+RECORDINGS_MIN_POWER_LEVEL="50"
+
+# --- интерфейс кнопки ------------------------------------------------------
+RECORDING_API_PREFIX="/recording"
+RECORDINGS_PUBLIC_PATH="/recordings/"
+
+# --- поведение установщика -------------------------------------------------
+# true - отказ входа бота останавливает установку. false - предупреждение,
+# шлюз ставится дальше (запись не начнётся, пока пароль не верный).
+STRICT_ACCOUNTS="false"
+# IP для проверки публичного HTTPS, если DNS ещё не указывает на сервер.
+PUBLIC_RESOLVE_IP=""
+# Удалять ли данные при --uninstall. true - записи и профиль бота сохраняются.
+PRESERVE_DATA_ON_UNINSTALL="true"
+# Cookie портала только по HTTPS. false - только для отладки на http.
+PORTAL_COOKIE_SECURE="true"
+# Optional per-worker overrides (indexed starting at 1). For existing profiles set existing.
+# WORKER_2_PROFILE_DIR=/matrix/recorder-plugin/profile-recorder-2
+# WORKER_2_PROFILE_MODE=new
+X11_DISPLAY_BASE=99
+RECORD_MAX_SECONDS=14400
+OPENID_VERIFY=on
+# SYNAPSE_FEDERATION_URL=http://synapse:8008
+
+# Вместо CSV/JSON: пути в порядке RECORDER_BOT_USERS, обычные файлы 0600.

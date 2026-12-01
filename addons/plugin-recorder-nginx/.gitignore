@@ -1,0 +1,39 @@
+# Секреты и локальные значения
+answers*.env
+*.env
+!.example.env
+secrets/
+*.password
+*.pem
+*.key
+*.crt
+profile-recorder*/
+profile-spk*/
+
+profile-*/
+deployment-local/
+
+# Логи и состояние установки
+*.log
+installer-*.log
+state/
+output/
+public/
+
+# Артефакты
+__pycache__/
+*.pyc
+.pytest_cache/
+node_modules/
+*.tar
+*.tar.gz
+*.zip
+SHA256SUMS.images.json
+
+# Редакторы
+.idea/
+.vscode/
+*.swp
+
+answers.meet.env
+answers.env

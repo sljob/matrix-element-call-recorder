@@ -1,0 +1,60 @@
+3.4.1-rc8 — что проверено и как
+
+Юнит/интеграционные тесты пакета (pytest, без Docker и без живых E2EE-комнат):
+  python3 -m pytest -q tests
+  133 passed, 6 skipped
+  Skipped — только тесты, которым нужен живой стенд (nginx в контейнере, docker,
+  Element Web, реальная E2EE-комната). Их роль на сервере выполняют скрипты диагностики.
+
+Что именно воспроизводят регрессы rc8:
+
+  tests/test_recordings_page_rc8.py
+    * room_display_name() не падает с NameError на первой же записи с настоящим room_id
+      (именно здесь rc7 отдавал 500 на /recordings/);
+    * index() отдаёт готовый index.html вместо 500, если рендер упал;
+    * страница группирует записи по комнатам и склеивает mp4+mp3+jpg в один блок;
+    * имя комнаты берётся из room.json, иначе показывается room_id;
+    * длительность, разрешение и размер попадают в подпись блока.
+
+  tests/test_answers_schema_rc8.py
+    * answers.example содержит только ключи, известные installer/answers.py;
+    * каждый ключ проходит enum/bool/int-разбор, значения по умолчанию совпадают с кодом.
+
+  tests/test_portal_page_rc7.py
+    * права: администратор сервера видит все комнаты, обычный пользователь — только свои;
+    * ссылки на файлы строятся от публичного префикса, а не от запроса.
+
+  tests/test_parallel_rc4.py, tests/test_worker_media.py
+    * pick_worker() не отдаёт один воркер двум комнатам: резервация атомарна под _lock;
+    * резерв снимается, когда задача вышла из активных состояний (RESERVE_GRACE),
+      RESERVE_TTL работает как страховка от зависшего состояния;
+    * медиа-файлы воркера (mp4/mp3/jpg) собираются в одну запись.
+
+  tests/test_nginx_render.py, tests/test_modules_dir.py, tests/test_module_config.py
+    * /recordings/ проксируется в rec-portal через resolver 127.0.0.11 (динамический DNS docker),
+      без фиксированного IP контейнера;
+    * без контроллера /recording/api/ отвечает JSON controller-not-installed, а не пустой 502;
+    * alias для каталога статики задан полным путём /usr/share/nginx/www/recording/;
+    * модуль Element Web ищет свой каталог в nginx -T, а не в несуществующем sites-enabled.
+
+  tests/test_rc6_stand.py (условия стенда из диагностики 64, без Docker)
+    * modules_dir: nginx -T без sites-enabled, alias /modules -> /modules (rc5 давал 404);
+    * модуль читается при rc=1 с непустым текстом, fallback только при пустом выводе;
+    * resolve_ca_file: fullchain.pem и <root>/certs находятся через auto;
+    * probe_module: PUBLIC_RESOLVE_IP -> refused, резерв 127.0.0.1 -> 200.
+
+  tests/test_stand_rc3.py, tests/test_stand_sources.py, tests/test_plan.py, tests/test_accounts.py
+    * --uninstall/--check не требуют паролей; KEY="" не считается источником;
+    * конфликт источников пароля называет ключи; пароль с запятой не искажает число аккаунтов;
+    * проверки портов и путей дают blocker, а не тихий отказ.
+
+Что НЕ проверяется в песочнице (только на стенде):
+  * реальная запись E2EE-звонка (Puppeteer + Chromium + FFmpeg + Xvfb + pulse);
+  * публикация файлов и rec-http;
+  * приём модуля кнопки в живом Element Web.
+
+Проверка на стенде meet (Ubuntu, docker compose, Element Web 1.12.23, внешний nginx):
+  bash install.sh --check   /root/answers.meet.env    # префлайт: 0 блокеров
+  bash install.sh --install /root/answers.meet.env    # установка
+  два браузера -> две разные комнаты -> «Начать запись» в обеих одновременно
+  curl -sS -o /dev/null -w '%{http_code}\n' https://<DOMAIN>/recordings/   # 200, не 500
