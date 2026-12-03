@@ -1,5 +1,7 @@
 # Matrix Element Call Recorder — nginx edition 3.4.1-rc8
 
+It integrates via the standard Element Web module API without forking or rebuilding the client, and leaves homeserver.yaml untouched.
+
 An E2EE call recording button for Matrix Element Call in installations where Element Web sits
 behind **your own nginx** (host or container) instead of Traefik. This is the nginx edition of
 `addons/plugin-recorder` from [matrix-element-call-recorder](https://github.com/sljob/matrix-element-call-recorder).
@@ -24,6 +26,16 @@ https://<DOMAIN>/recording/api/*       -> rec-controller:8765
 https://<DOMAIN>/recordings/           recordings archive -> rec-portal:8899
 http://127.0.0.1:18085/healthz         gateway health (local only)
 ```
+
+## Security & Privacy Model
+
+This add-on is designed to respect Matrix's end-to-end encryption (E2EE) threat model, user consent, and modern token-rotation standards:
+
+* **No hidden server-side interception:** E2EE is never bypassed on the homeserver. The recorder joins the room as a regular, visible Matrix participant (`@recorder-...`) with a clear display name and avatar. Everyone in the call sees the bot in the room member list and call roster; if the bot is not in the room, it physically cannot decrypt or record anything.
+* **Zero user `access_token` exposure:** Neither the recording controller (`/recording/api/*`) nor the archive portal (`/recordings/`) ever reads, transmits, or stores a user's personal Matrix `access_token`. The Element Web module exchanges a short-lived, single-use Matrix OpenID token (`X-Recorder-Openid`), verified via `/_matrix/federation/v1/openid/userinfo`, and issues an `HttpOnly`, `SameSite=Lax` portal session cookie. This makes the add-on compatible with Matrix token rotation (MSC3861 / MAS).
+* **Least-privilege room checks & credentials:** Room membership, power-level checks (`RECORDING_MIN_POWER_LEVEL`, `RECORDINGS_MIN_POWER_LEVEL`), and room names are queried using dedicated recorder bot accounts whose passwords live in `0600` secret files (`/run/secrets/bot-N.password`). No `registration_shared_secret` or admin-level room power (`PL 100`) is required.
+* **Standard Element Web integration:** Uses the official Element Web module API (`addRoomHeaderButtonCallback`) without forking or rebuilding Element Web, and does not modify Synapse's `homeserver.yaml`.
+
 
 ## Profiles
 
