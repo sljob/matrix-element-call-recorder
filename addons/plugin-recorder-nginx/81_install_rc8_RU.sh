@@ -8,7 +8,7 @@ set -uo pipefail
 VER=3.4.1-rc8
 NAME=plugin-recorder-nginx-$VER
 ARCHIVE=${ARCHIVE:-/root/$NAME.tar.gz}
-SHA=154dc212f4897683ad416ea36a16f4aee944ac2f149b5d3fea290b5420e9d3bc
+SHA=1879b80cd520e726602c5c1156129275afcfc72a38601cd2f5dae1bf1bde69fd
 URL=https://github.com/sljob/matrix-element-call-recorder/releases/download/v$VER/$NAME.tar.gz
 KITROOT=/root/rc8kit
 KIT=$KITROOT/$NAME
