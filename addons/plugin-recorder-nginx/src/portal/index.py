@@ -9,55 +9,68 @@ Two rules that make this different from a static file server:
   2. Every file request is re-authorized. Copying a link to a colleague who is
      not in the room yields 403, not the MP4.
 
-Authorization is delegated to Synapse: the browser sends its own access token,
-we call /_matrix/client/v3/account/whoami to learn the user id, then read the
-room state for membership and power level. Server admins see everything.
+Authorization is delegated to Synapse: the browser sends a one-time Matrix
+OpenID token, we verify it via /_matrix/federation/v1/openid/userinfo to learn
+the user id, and then read the room state using the recorder bot account.
+Server admins see everything.
 """
 
 import datetime
 import functools
 import html
 import io
-import time
 import json
 import os
 import re
+import secrets
+import threading
+import time
 import urllib.parse
 
 import requests
-from flask import Flask, jsonify, request, send_file, Response, abort
+from flask import Flask, jsonify, request, send_file, Response, abort, session
 
 try:
     import recordings_page
-except ImportError:  # страница не сломает портал, даже если модуль не смонтирован
+except ImportError:
     recordings_page = None
 
 PORT = int(os.environ.get("PORT", "8899"))
 PUBLIC_DIR = os.environ.get("PUBLIC_DIR", "/public")
 SYNAPSE_URL = os.environ.get("SYNAPSE_URL", "").rstrip("/")
+SYNAPSE_FEDERATION_URL = os.environ.get("SYNAPSE_FEDERATION_URL", SYNAPSE_URL).rstrip("/")
 DOMAIN = os.environ.get("DOMAIN", "")
 LANG = os.environ.get("INSTALL_LANGUAGE", "ru")
 CA = os.environ.get("TLS_CA_FILE", "")
 CACHE_TTL = 0
 
-# Minimum room power level required to SEE and DOWNLOAD this room's recordings.
-# Deliberately separate from RECORDING_MIN_POWER_LEVEL: being allowed to start
-# a recording and being allowed to read it back are different rights, and some
-# deployments do want to grant the first without the second.
-# Default 50 = room admin, matching the reference monolithic implementation.
 VIEW_MIN = int(os.environ.get("RECORDINGS_MIN_POWER_LEVEL", "50"))
-
-# The portal is mounted under this browser-visible prefix (nginx strips it
-# before proxying). Cookies must carry the browser path, not the proxied one.
-COOKIE_NAME = "recorder_mx_token"
 COOKIE_PATH = os.environ.get("PORTAL_COOKIE_PATH", "/recordings/")
 
-app = Flask(__name__)
-SESSION = requests.Session()
+ACCOUNTS = [a.strip() for a in os.environ.get("RECORDER_ACCOUNTS", "").split(",") if a.strip()]
+BOT_PASSWORD_FILE = os.environ.get("RECORDER_BOT_PASSWORD_FILE", "/run/secrets/bot-1.password")
 
-_auth_cache = {}   # token hash -> (user_id, expires)
-_room_cache = {}   # room_id -> (state dict, expires)
-_name_cache = {}  # room_id -> (display name, expires)  [rc8: was used, never defined]
+app = Flask(__name__)
+_secret_file = os.environ.get("PORTAL_SECRET_FILE", "")
+if _secret_file and os.path.isfile(_secret_file):
+    app.secret_key = open(_secret_file, "rb").read().strip()
+else:
+    app.secret_key = os.environ.get("PORTAL_SECRET_KEY") or secrets.token_hex(32)
+
+app.config.update(
+    SESSION_COOKIE_NAME="recorder_portal_session",
+    SESSION_COOKIE_PATH=COOKIE_PATH,
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("PORTAL_COOKIE_SECURE", "true").lower() != "false",
+    PERMANENT_SESSION_LIFETIME=7 * 24 * 3600,
+)
+
+SESSION = requests.Session()
+_service_token = None
+_service_lock = threading.Lock()
+_room_cache = {}
+_name_cache = {}
 
 T = {
     "ru": {
@@ -127,62 +140,98 @@ def verify():
     return CA if CA and os.path.isfile(CA) else True
 
 
-def token_from_request():
-    h = request.headers.get("Authorization", "")
-    if h.startswith("Bearer "):
-        return h[7:].strip()
-    return (request.cookies.get(COOKIE_NAME) or "").strip()
-
-
-def whoami(token):
-    """Resolve the caller. Cached briefly: this runs on every file request."""
-    if not token or not SYNAPSE_URL:
+def _service_login():
+    """Токен сервисного устройства бота #1. Один login на процесс."""
+    global _service_token
+    with _service_lock:
+        if _service_token:
+            return _service_token
+        if not ACCOUNTS or not SYNAPSE_URL or not os.path.isfile(BOT_PASSWORD_FILE):
+            return None
+        password = open(BOT_PASSWORD_FILE, encoding="utf-8").read().rstrip("\n")
+        payload = {
+            "type": "m.login.password",
+            "identifier": {"type": "m.id.user", "user": ACCOUNTS[0]},
+            "password": password,
+            "device_id": "RECORDER_PORTAL_1",
+        }
+        try:
+            r = SESSION.post(SYNAPSE_URL + "/_matrix/client/v3/login",
+                             json=payload, timeout=8, verify=verify())
+            if r.status_code == 200:
+                _service_token = r.json().get("access_token")
+                return _service_token
+        except requests.RequestException:
+            pass
         return None
-    import hashlib
-    key = hashlib.sha256(token.encode()).hexdigest()
-    now = time.monotonic()
-    hit = _auth_cache.get(key)
-    if hit and hit[1] > now:
-        return hit[0]
+
+
+def _bot_get(path, timeout=6):
+    """GET-запрос в Synapse от имени бота с перелогином при 401."""
+    global _service_token
+    for attempt in range(2):
+        tok = _service_login()
+        if not tok:
+            return None
+        try:
+            r = SESSION.get(SYNAPSE_URL + path,
+                            headers={"Authorization": "Bearer " + tok},
+                            timeout=timeout, verify=verify())
+            if r.status_code == 401 and attempt == 0:
+                with _service_lock:
+                    _service_token = None
+                continue
+            return r
+        except requests.RequestException:
+            return None
+    return None
+
+def verify_openid(openid_token):
+    """Проверяем одноразовый OpenID-токен через Federation API Synapse."""
+    if not openid_token or not SYNAPSE_FEDERATION_URL:
+        return None
     try:
-        r = SESSION.get(SYNAPSE_URL + "/_matrix/client/v3/account/whoami",
-                        headers={"Authorization": "Bearer " + token},
-                        timeout=5, verify=verify())
+        r = SESSION.get(
+            SYNAPSE_FEDERATION_URL + "/_matrix/federation/v1/openid/userinfo",
+            params={"access_token": openid_token},
+            timeout=5, verify=verify(),
+        )
         if r.status_code == 200:
-            uid = r.json().get("user_id")
-            if uid:
-                if CACHE_TTL > 0:
-                    _auth_cache[key] = (uid, now + CACHE_TTL)
-                return uid
+            sub = r.json().get("sub") or ""
+            if sub.startswith("@") and (not DOMAIN or sub.endswith(":" + DOMAIN)):
+                return sub
     except requests.RequestException:
         pass
     return None
 
 
-def room_access(token, user_id, room_id):
+def current_user():
+    """Возвращает user_id из подписанной сессии или из заголовка X-Recorder-Openid."""
+    uid = session.get("user")
+    if isinstance(uid, str) and uid.startswith("@"):
+        return uid
+    oid = (request.headers.get("X-Recorder-Openid") or "").strip()
+    return verify_openid(oid) if oid else None
+
+def room_access(user_id, room_id):
     """Return (is_member, power_level) for this user in this room."""
     now = time.monotonic()
-    key = (token, user_id, room_id)
-    hit = _room_cache.get(key)
+    hit = _room_cache.get(room_id)
     if hit and hit[1] > now:
         state = hit[0]
     else:
         state = {}
-        try:
-            r = SESSION.get(
-                "%s/_matrix/client/v3/rooms/%s/state"
-                % (SYNAPSE_URL, urllib.parse.quote(room_id, safe="")),
-                headers={"Authorization": "Bearer " + token}, timeout=6, verify=verify())
-            if r.status_code == 200:
-                for ev in r.json():
-                    if ev.get("type") == "m.room.member":
-                        state.setdefault("members", {})[ev.get("state_key")] = ev
-                    elif ev.get("type") == "m.room.power_levels":
-                        state["pl"] = ev.get("content", {})
-        except requests.RequestException:
+        r = _bot_get("/_matrix/client/v3/rooms/%s/state"
+                     % urllib.parse.quote(room_id, safe=""), timeout=6)
+        if not r or r.status_code != 200:
             return False, 0
+        for ev in r.json():
+            if ev.get("type") == "m.room.member":
+                state.setdefault("members", {})[ev.get("state_key")] = ev
+            elif ev.get("type") == "m.room.power_levels":
+                state["pl"] = ev.get("content", {})
         if CACHE_TTL > 0:
-            _room_cache[key] = (state, now + CACHE_TTL)
+            _room_cache[room_id] = (state, now + CACHE_TTL)
 
     members = state.get("members", {})
     me = members.get(user_id)
@@ -194,15 +243,11 @@ def room_access(token, user_id, room_id):
     return True, int(level) if isinstance(level, (int, float)) else 0
 
 
-def is_server_admin(token, user_id):
+def is_server_admin(user_id):
     """Server admins see every recording. Uses the standard Synapse admin API."""
-    try:
-        r = SESSION.get(
-            "%s/_synapse/admin/v2/users/%s" % (SYNAPSE_URL, urllib.parse.quote(user_id, safe="")),
-            headers={"Authorization": "Bearer " + token}, timeout=5, verify=verify())
-        return r.status_code == 200 and bool(r.json().get("admin"))
-    except requests.RequestException:
-        return False
+    r = _bot_get("/_synapse/admin/v2/users/%s"
+                 % urllib.parse.quote(user_id, safe=""), timeout=5)
+    return bool(r and r.status_code == 200 and r.json().get("admin"))
 
 
 # --------------------------------------------------------------------------
@@ -260,7 +305,7 @@ def room_id_from_dir(room_dir):
     return "!" + room_dir
 
 
-def allowed_entries(token, user_id, entries):
+def allowed_entries(user_id, entries):
     """Filter entries by room membership AND room power level.
 
     Membership alone is not enough: a PL0 member can sit in the call but must
@@ -269,18 +314,36 @@ def allowed_entries(token, user_id, entries):
     comes from RECORDINGS_MIN_POWER_LEVEL instead of being hardcoded, and it is
     independent from the level that may start a recording.
     """
-    admin = is_server_admin(token, user_id)
+    admin = is_server_admin(user_id)
     decisions = {}
     kept = []
     for e in entries:
         rid = room_id_from_dir(e["room_dir"])
         if rid not in decisions:
-            decisions[rid] = (True, 999) if admin else room_access(token, user_id, rid)
+            decisions[rid] = (True, 999) if admin else room_access(user_id, rid)
         member, pl = decisions[rid]
         if member and (admin or pl >= VIEW_MIN):
             kept.append(e)
     return kept
 
+@app.get("/")
+@app.get("/index.html")
+def index():
+    user = current_user()
+
+    if not user:
+        return Response(render_login(), mimetype="text/html; charset=utf-8")
+
+    entries = allowed_entries(user, scan_public())
+    try:
+        body = render_index(entries, user)
+    except Exception:  # noqa: BLE001 - страница архива не имеет права падать
+        app.logger.exception("recordings: render failed, serving static page")
+        body = _static_page()
+        if not body:
+            return Response(_simple_error(), status=503,
+                            mimetype="text/html; charset=utf-8")
+    return Response(body, mimetype="text/html; charset=utf-8")
 
 def human(n):
     for unit in ("B", "KB", "MB", "GB"):
@@ -312,78 +375,39 @@ def private_response(resp):
 def healthz():
     return {"ok": True, "synapse": bool(SYNAPSE_URL), "lang": LANG}
 
-
-@app.get("/")
-@app.get("/index.html")
-def index():
-    token = token_from_request()
-    user = whoami(token) if token else None
-
-    if not user:
-        return Response(render_login(), mimetype="text/html; charset=utf-8")
-
-    entries = allowed_entries(token, user, scan_public())
-    try:
-        body = render_index(entries, user, token)
-    except Exception:  # noqa: BLE001 - страница архива не имеет права падать
-        app.logger.exception("recordings: render failed, serving static page")
-        body = _static_page()
-        if not body:
-            return Response(_simple_error(), status=503,
-                            mimetype="text/html; charset=utf-8")
-    return Response(body, mimetype="text/html; charset=utf-8")
-
-
 @app.post("/session")
-def session():
-    """Exchange the Element access token for an HttpOnly cookie.
-
-    Why this exists: the Recordings link opens in a new tab, and a plain <a>
-    sends no Authorization header. Element keeps its token in localStorage, so
-    the browser has it but never attaches it -- the portal answered "Нет
-    доступа" on every click, forever.
-
-    The token never enters a URL (no referrer or log leak), the cookie is
-    HttpOnly and SameSite=Lax, and it is scoped to the portal path.
-    """
-    body = request.get_json(silent=True) or {}
-    token = (body.get("access_token") or token_from_request() or "").strip()
-    if not token:
-        return jsonify({"ok": False, "error": "no token"}), 400
-    user = whoami(token)
+def create_session():
+    """Exchange a one-time Matrix OpenID token for a signed HttpOnly session cookie."""
+    oid = (request.headers.get("X-Recorder-Openid") or "").strip()
+    if not oid:
+        return jsonify({"ok": False, "error": "no openid token"}), 400
+    user = verify_openid(oid)
     if not user:
-        return jsonify({"ok": False, "error": "invalid or expired token"}), 401
+        return jsonify({"ok": False, "error": "invalid or expired openid token"}), 401
 
-    resp = jsonify({"ok": True, "user": user, "path": COOKIE_PATH})
-    # Secure only when the request itself arrived over TLS, so the same build
-    # works on http://127.0.0.1 during commissioning.
-    secure = os.environ.get("PORTAL_COOKIE_SECURE", "true").lower() != "false"
-    resp.set_cookie(COOKIE_NAME, token, max_age=7 * 24 * 3600, path=COOKIE_PATH,
-                    httponly=True, samesite="Lax", secure=secure)
-    return resp
+    session.clear()
+    session.permanent = True
+    session["user"] = user
+    return jsonify({"ok": True, "user": user, "path": COOKIE_PATH})
 
 
 @app.post("/logout")
 def logout():
-    resp = jsonify({"ok": True})
-    resp.delete_cookie(COOKIE_NAME, path=COOKIE_PATH)
-    return resp
+    session.clear()
+    return jsonify({"ok": True})
 
 
 @app.get("/api/list")
 def api_list():
-    token = token_from_request()
-    user = whoami(token)
+    user = current_user()
     if not user:
         return {"ok": False, "error": "unauthorized"}, 401
-    entries = allowed_entries(token, user, scan_public())
+    entries = allowed_entries(user, scan_public())
     return {"ok": True, "user": user, "recordings": entries}
-
 
 @app.get("/files/<path:rel>")
 def file(rel):
-    token = token_from_request()
-    user = whoami(token)
+    user = current_user()
     if not user:
         abort(401)
     if not SAFE.fullmatch(rel) or ".." in rel.split("/"):
@@ -393,8 +417,8 @@ def file(rel):
 
     room_dir = rel.split("/")[0] if "/" in rel else ""
     rid = room_id_from_dir(room_dir)
-    if not is_server_admin(token, user):
-        member, pl = room_access(token, user, rid)
+    if not is_server_admin(user):
+        member, pl = room_access(user, rid)
         if not member:
             app.logger.warning("denied %s for %s (room %s): not a member", rel, user, rid)
             abort(403)
@@ -410,7 +434,6 @@ def file(rel):
     if os.path.commonpath([full, os.path.realpath(PUBLIC_DIR)]) != os.path.realpath(PUBLIC_DIR) or not os.path.isfile(full):
         abort(404)
     return send_file(full, conditional=True)
-
 
 # --------------------------------------------------------------------------
 # minimal HTML (no build step, no external assets)
@@ -492,15 +515,28 @@ def render_login():
     var el = document.getElementById("msg");
     if (el) el.textContent = text;
   }}
-  async function login() {{
+  async function requestOpenId(t) {{
+    var hs = "/_matrix/client/v3";
+    var headers = {{ Authorization: "Bearer " + t, "Content-Type": "application/json" }};
+    var w = await fetch(hs + "/account/whoami", {{ headers: headers }});
+    if (!w.ok) throw new Error("Matrix HTTP " + w.status);
+    var uid = (await w.json()).user_id;
+    var r = await fetch(hs + "/user/" + encodeURIComponent(uid) + "/openid/request_token", {{
+      method: "POST", headers: headers, body: "{{}}"
+    }});
+    if (!r.ok) throw new Error("OpenID HTTP " + r.status);
+    return (await r.json()).access_token;
+  }}
+    async function login() {{
     var t = token();
     if (!t) {{ say({no_token}); return; }}
     try {{
+      var oid = await requestOpenId(t);
       var res = await fetch("session", {{
         method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
+        headers: {{ "Content-Type": "application/json", "X-Recorder-Openid": oid }},
         credentials: "same-origin",
-        body: JSON.stringify({{ access_token: t }})
+        body: "{{}}"
       }});
       var data = await res.json().catch(function () {{ return {{}}; }});
       if (res.ok && data.ok) {{ location.replace("./"); return; }}
@@ -568,11 +604,10 @@ def human_duration(seconds):
     minutes, secs = divmod(rest, 60)
     return "%d:%02d:%02d" % (hours, minutes, secs) if hours else "%d:%02d" % (minutes, secs)
 
-
-def room_display_name(token, rid):
+def room_display_name(rid):
     """m.room.name, then m.room.canonical_alias. Never fatal: a room with no
     name is shown by its id, which is what the archive has anyway."""
-    if not rid or not SYNAPSE_URL or not token:
+    if not rid or not SYNAPSE_URL:
         return ""
     now = time.monotonic()
     hit = _name_cache.get(rid)
@@ -580,20 +615,16 @@ def room_display_name(token, rid):
         return hit[0]
     name = ""
     for event, key in (("m.room.name", "name"), ("m.room.canonical_alias", "alias")):
-        try:
-            r = SESSION.get("%s/_matrix/client/v3/rooms/%s/state/%s"
-                            % (SYNAPSE_URL, urllib.parse.quote(rid, safe=""), event),
-                            headers={"Authorization": "Bearer " + token},
-                            timeout=4, verify=verify())
-            if r.status_code == 200:
-                name = (r.json() or {}).get(key) or ""
-                if name:
-                    break
-        except requests.RequestException:
+        r = _bot_get("/_matrix/client/v3/rooms/%s/state/%s"
+                     % (urllib.parse.quote(rid, safe=""), event), timeout=4)
+        if not r:
             break
+        if r.status_code == 200:
+            name = (r.json() or {}).get(key) or ""
+            if name:
+                break
     _name_cache[rid] = (name, now + 300)
     return name
-
 
 def group_recordings(entries):
     """Files -> one dict per recording: mp4, mp3 and jpg share a base name.
@@ -678,7 +709,7 @@ def _simple_error():
                html.escape(t("empty"))))
 
 
-def _legacy_index(entries, user, token=""):
+def _legacy_index(entries, user):
     """Запасная разметка на случай, если recordings_page недоступен."""
     metas = load_meta()
     cards = []
@@ -706,7 +737,7 @@ def _static_page():
         return None
 
 
-def render_index(entries, user, token=""):
+def render_index(entries, user):
     """Группировка и разметка — из шаблона монолитной сборки.
 
     Авторизация остаётся здесь: `entries` уже отфильтрованы по членству и
@@ -744,11 +775,11 @@ def render_index(entries, user, token=""):
         }
 
     groups = []
-    for rid in sorted(rooms, key=lambda x: (room_display_name(token, x) or x).lower()):
+    for rid in sorted(rooms, key=lambda x: (room_display_name(x) or x).lower()):
         groups.append({
             "room_id": rid,
             "room_dir": rooms[rid][0]["room_dir"] if rooms[rid] else "",
-            "room_name": room_display_name(token, rid),
+            "room_name": room_display_name(rid),
             "recordings": sorted([item(r) for r in rooms[rid]],
                                  key=lambda r: r["mtime"], reverse=True),
         })
@@ -757,9 +788,9 @@ def render_index(entries, user, token=""):
                        "recordings": sorted([item(r) for r in orphan],
                                             key=lambda r: r["mtime"], reverse=True)})
 
-    role = t("admin") if (token and is_server_admin(token, user)) else t("room_admin")
+    role = t("admin") if is_server_admin(user) else t("room_admin")
     if recordings_page is None:
-        return _legacy_index(entries, user, token)
+        return _legacy_index(entries, user)
     return recordings_page.render(groups, lang=LANG, user=user, role=role,
                                   prefix="", logout_link="logout")
 

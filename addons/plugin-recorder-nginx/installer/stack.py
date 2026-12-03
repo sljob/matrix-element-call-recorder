@@ -49,7 +49,7 @@ CONTROLLER = """  rec-controller:
     networks:
       - {network}
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8765/health',timeout=3)"]
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:' + '8765/health',timeout=3)"]
       interval: 20s
       timeout: 5s
       retries: 5
@@ -67,6 +67,10 @@ PORTAL = """  rec-portal:
       PORT: "8899"
       PUBLIC_DIR: "/public"
       SYNAPSE_URL: "{synapse_internal}"
+      SYNAPSE_FEDERATION_URL: "{fed}"
+      RECORDER_ACCOUNTS: "{accounts}"
+      RECORDER_BOT_PASSWORD_FILE: /run/secrets/bot-1.password
+      PORTAL_SECRET_FILE: /run/secrets/portal.secret
       DOMAIN: "{domain}"
       INSTALL_LANGUAGE: "{lang}"
       TLS_CA_FILE: "{ca_inside}"
@@ -76,18 +80,21 @@ PORTAL = """  rec-portal:
     volumes:
       - {release_root}/portal/index.py:/app/index.py:ro
       - {release_root}/portal/recordings_page.py:/app/recordings_page.py:ro
+      - {secrets_root}/bot-1.password:/run/secrets/bot-1.password:ro
+      - {secrets_root}/portal.secret:/run/secrets/portal.secret:ro
       - {public}:/public:ro{ca_volume}
     ports:
       - "127.0.0.1:{portal_port}:8899"
     networks:
       - {network}
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8899/healthz',timeout=3)"]
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:' + '8899/healthz',timeout=3)"]
       interval: 20s
       timeout: 5s
       retries: 5
       start_period: 10s
 """
+
 
 PUBLISHER = """  rec-publisher:
     image: {image}
@@ -203,13 +210,16 @@ def write_secrets(a, plan):
     os.makedirs(plan["secrets_dir"], mode=0o700, exist_ok=True)
     os.chmod(plan["secrets_dir"], 0o700)
     import secrets
-    target=os.path.join(plan['secrets_dir'],'recorder.token')
-    if not os.path.exists(target):
-        fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-        with os.fdopen(fd,'w') as f: f.write(secrets.token_hex(32))
-    if not open(target).read().strip(): die('recorder.token пуст')
-    os.chmod(target,0o600)
     written = []
+    for name in ("recorder.token", "portal.secret"):
+        target = os.path.join(plan["secrets_dir"], name)
+        if not os.path.exists(target):
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(secrets.token_hex(32))
+        if not open(target).read().strip():
+            die(name + " пуст")
+        os.chmod(target, 0o600)
     for index, password in enumerate(plan["passwords"][:plan["workers"]], 1):
         target = os.path.join(plan["secrets_dir"], "bot-%d.password" % index)
         # docker создаёт каталог, если файл источника для bind-mount отсутствует;

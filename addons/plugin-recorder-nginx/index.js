@@ -409,7 +409,7 @@ function RecorderControls(props) {
       key: "link",
       className: "rp-link",
       href: new URL(cfg.recordingsPath, window.location.origin).toString(),
-      onClick: (ev) => {
+      onClick: async (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
         const target = new URL(cfg.recordingsPath, window.location.origin);
@@ -422,11 +422,18 @@ function RecorderControls(props) {
           store.set({message: "noToken", error: true, detail: ""});
           return;
         }
-        fetch(target.pathname.replace(/\/?$/, "/") + "session", {
-          method: "POST", credentials: "same-origin", cache: "no-store",
-          headers: {"Content-Type": "application/json", Authorization: "Bearer " + token},
-          body: "{}",
-        }).then(async (res) => {
+        try {
+          const openid = await recorderProof(cfg.apiBase, "", "portal", token);
+          const res = await fetch(target.pathname.replace(/\/?$/, "/") + "session", {
+            method: "POST",
+            credentials: "same-origin",
+            cache: "no-store",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Recorder-Openid": openid,
+            },
+            body: "{}",
+          });
           if (!res.ok) throw new Error("Portal session HTTP " + res.status);
           if (!(res.headers.get("Content-Type") || "").includes("application/json"))
             throw new Error("Portal route returned HTML instead of JSON: check HTTPS nginx /recordings/");
@@ -434,10 +441,10 @@ function RecorderControls(props) {
           if (data.ok !== true || !data.user) throw new Error("Invalid portal session response");
           if (tab) tab.location.replace(target.href);
           else window.location.assign(target.href);
-        }).catch((err) => {
+        } catch (err) {
           if (tab) tab.close();
           store.set({message: "failed", error: true, detail: err.message});
-        });
+        }
       },
       target: "_blank",
       rel: "noopener noreferrer",
