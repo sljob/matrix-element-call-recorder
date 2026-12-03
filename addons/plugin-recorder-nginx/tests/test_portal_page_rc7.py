@@ -61,7 +61,7 @@ def test_page_has_player_meta_and_download_links(tmp_path, monkeypatch):
         _entry("%s/%s.mp3" % (room, base), 790_000, 100),
         _entry("%s/%s.jpg" % (room, base), 32_000, 100),
     ]
-    body = portal.render_index(entries, "@admin:meet.example", token="")
+    body = portal.render_index(entries, "@admin:meet.example")
 
     assert body.count("<div class='rec'>") == 1, "one recording must be one card"
     assert "<video controls" in body
@@ -79,7 +79,7 @@ def test_page_has_player_meta_and_download_links(tmp_path, monkeypatch):
 def test_recording_without_room_json_is_listed_apart(tmp_path, monkeypatch):
     portal = _load(tmp_path, monkeypatch)
     entries = [_entry("room-deadbeef/rec-2026-11-26T11-10-01-487Z.mp4", 1000, 5)]
-    body = portal.render_index(entries, "@admin:meet.example", token="")
+    body = portal.render_index(entries, "@admin:meet.example")
     assert "Записи без привязки к комнате" in body
     assert "room-deadbeef" in body
 

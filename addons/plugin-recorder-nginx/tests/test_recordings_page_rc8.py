@@ -110,11 +110,12 @@ def test_portal_renders_and_never_500(public, monkeypatch):
     assert hasattr(portal, "_name_cache"), "кэш имён комнат должен быть объявлен"
 
     client = portal.app.test_client()
-    monkeypatch.setattr(portal, "token_from_request", lambda: "t0ken")
-    monkeypatch.setattr(portal, "whoami", lambda token: "@user:example.org")
-    monkeypatch.setattr(portal, "allowed_entries", lambda tok, uid, entries: entries)
-    monkeypatch.setattr(portal, "is_server_admin", lambda tok, uid: False)
-    monkeypatch.setattr(portal, "room_display_name", lambda tok, rid: "")
+    client.environ_base["HTTP_HOST"] = "example.org"
+    client.environ_base["wsgi.url_scheme"] = "https"
+    monkeypatch.setattr(portal, "current_user", lambda: "@user:example.org")
+    monkeypatch.setattr(portal, "allowed_entries", lambda uid, entries: entries)
+    monkeypatch.setattr(portal, "is_server_admin", lambda uid: False)
+    monkeypatch.setattr(portal, "room_display_name", lambda rid: "")
 
     resp = client.get("/")
     assert resp.status_code == 200
@@ -132,11 +133,57 @@ def test_render_failure_falls_back_to_static(public, monkeypatch):
 
     (public / "index.html").write_text("STATIC-FALLBACK", encoding="utf-8")
     client = portal.app.test_client()
-    monkeypatch.setattr(portal, "token_from_request", lambda: "t0ken")
-    monkeypatch.setattr(portal, "whoami", lambda token: "@user:example.org")
+    client.environ_base["HTTP_HOST"] = "example.org"
+    client.environ_base["wsgi.url_scheme"] = "https"
+    monkeypatch.setattr(portal, "current_user", lambda: "@user:example.org")
     monkeypatch.setattr(portal, "scan_public", lambda: [])
     monkeypatch.setattr(portal, "render_index", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
 
     resp = client.get("/")
     assert resp.status_code == 200
     assert "STATIC-FALLBACK" in resp.get_data(as_text=True)
+
+
+
+def test_portal_openid_session_and_rejects_bearer(public, monkeypatch):
+    """OpenID: обмен X-Recorder-Openid на HttpOnly-куку, CSRF-защита и запрет Bearer."""
+    monkeypatch.setenv("PUBLIC_DIR", str(public))
+    monkeypatch.setenv("SYNAPSE_URL", "http://synapse.local:8008")
+    monkeypatch.setenv("DOMAIN", "example.org")
+    monkeypatch.setenv("PORTAL_COOKIE_PATH", "/recordings/")
+    sys.modules.pop("index", None)
+    import index as portal
+
+    monkeypatch.setattr(portal, "verify_openid", lambda tok: "@alice:example.org" if tok == "valid-oid" else "")
+    client = portal.app.test_client()
+
+    # 1. Старый Bearer access_token не даёт доступ к API
+    r_bearer = client.get("/api/list", headers={"Authorization": "Bearer syt_user_secret"})
+    assert r_bearer.status_code == 401
+
+    # 2. Чужой Origin отклоняется CSRF-защитой (403)
+    r_csrf = client.post(
+        "/session",
+        base_url="https://example.org",
+        headers={"X-Recorder-Openid": "valid-oid", "Origin": "https://evil.example"},
+    )
+    assert r_csrf.status_code == 403
+
+    # 3. Невалидный одноразовый OpenID отклоняется (401)
+    r_bad = client.post(
+        "/session",
+        base_url="https://example.org",
+        headers={"X-Recorder-Openid": "bad-oid", "Origin": "https://example.org"},
+    )
+    assert r_bad.status_code == 401
+
+    # 4. Валидный OpenID обменивается на HttpOnly-куку
+    r_ok = client.post(
+        "/session",
+        base_url="https://example.org",
+        headers={"X-Recorder-Openid": "valid-oid", "Origin": "https://example.org"},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.get_json()["user"] == "@alice:example.org"
+    set_cookie = r_ok.headers.get("Set-Cookie", "")
+    assert "HttpOnly" in set_cookie
