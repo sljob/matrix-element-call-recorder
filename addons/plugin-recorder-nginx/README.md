@@ -93,6 +93,12 @@ python3 -m pytest -q tests
 is covered by a regression: `tests/test_recordings_page_rc8.py`, `tests/test_portal_page_rc7.py`,
 `tests/test_answers_schema_rc8.py`, `tests/test_parallel_rc4.py`.
 
+## Authorship & AI Disclosure
+
+* **Author & Maintainer:** [sljob](https://github.com/sljob) (system administrator). The author defined the architecture, security requirements, deployment workflow, and acceptance testing, and runs this add-on in production for their organization.
+* **AI-Assisted Development:** Parts of the code, tests, and documentation were drafted with the assistance of LLMs under human supervision, review, and live testing.
+* **Disclaimer:** This is an independent community project and is not affiliated with or officially endorsed by Element or the Matrix.org Foundation.
+
 ## License
 
 See [LICENSE](LICENSE).
