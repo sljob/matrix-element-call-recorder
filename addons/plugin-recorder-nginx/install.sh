@@ -18,13 +18,13 @@
 # arguments and turning any failure into a clear report.
 #
 # Modes:
-# --check only check: plan, blockers. It doesn't change anything.
-# --install the installation or update.
-# --verify acceptance: all points of the record button chain.
-# --doctor diagnosis is unchanged.
-# --uninstall delete containers and module; entries and bot profile remain.
-# --save-images collect/find images and save them to .tar for another server.
-# --sanitize to make an impersonal copy of the package for publication on GitHub.
+#   --check only check: plan, blockers. It doesn't change anything.
+#   --install the installation or update.
+#   --verify acceptance: all points of the record button chain.
+#   --doctor diagnosis is unchanged.
+#   --uninstall delete containers and module; entries and bot profile remain.
+#   --save-images collect/find images and save them to .tar for another server.
+#   --sanitize to make an impersonal copy of the package for publication on GitHub.
 #
 # ==========================================================================
 set -Eeuo pipefail
