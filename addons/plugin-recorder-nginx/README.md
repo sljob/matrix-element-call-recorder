@@ -44,6 +44,21 @@ This add-on is designed to respect Matrix's end-to-end encryption (E2EE) threat 
 | `gateway` | `record-plugin-static` container (nginx) + button static files + Element Web module | docker, Element Web |
 | `full` | all of the above + `rec-controller`, `rec-portal`, `rec-publisher`, `rec-worker-N` | the same + plugin images and bot passwords |
 
+### Available `install.sh` modes & options
+
+| Flag | Description |
+| :--- | :--- |
+| `--check` | Dry-run validation: checks the deployment plan and blockers without making changes. |
+| `--install` | Installs or upgrades the plugin containers and Element Web module. |
+| `--verify` | End-to-end acceptance check across all components of the recording pipeline. |
+| `--doctor` | Prints a read-only diagnostic report for troubleshooting without modifying the system. |
+| `--save-images` | Finds or builds the required Docker images and exports them to a `.tar` file for transfer to another server. |
+| `--import-secrets` | Finds existing bot passwords from legacy monolith or Traefik setups and saves them as `0600` files in `RECORDER_BOT_PASSWORD_DIR`. |
+| `--sanitize` | Creates an anonymized copy of the package (strips answers, logs, and deployment IDs) safe for publishing. |
+| `--uninstall` | Removes plugin containers and the Element Web module while preserving recorded files and bot E2EE profiles. |
+
+Additional options: `--build-images`, `--image-source <auto|local|build|pull>`, `--install-profile <gateway|full|auto>`.
+
 ## Install
 
 ```bash
