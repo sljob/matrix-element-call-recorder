@@ -13,6 +13,19 @@
 #    --uninstall    удалить контейнеры и модуль; записи и профиль бота остаются.
 #    --save-images  собрать/найти образы и сохранить их в .tar для другого сервера.
 #    --sanitize     сделать обезличенную копию пакета для публикации на GitHub.
+#
+# Thin trigger. All solutions are in the installer/*.py; here is only the analysis
+# arguments and turning any failure into a clear report.
+#
+# Modes:
+# --check only check: plan, blockers. It doesn't change anything.
+# --install the installation or update.
+# --verify acceptance: all points of the record button chain.
+# --doctor diagnosis is unchanged.
+# --uninstall delete containers and module; entries and bot profile remain.
+# --save-images collect/find images and save them to .tar for another server.
+# --sanitize to make an impersonal copy of the package for publication on GitHub.
+#
 # ==========================================================================
 set -Eeuo pipefail
 
