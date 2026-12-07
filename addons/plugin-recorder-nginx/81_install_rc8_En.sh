@@ -8,7 +8,7 @@ set -uo pipefail
 VER=3.4.1-rc8
 NAME=plugin-recorder-nginx-$VER
 ARCHIVE=${ARCHIVE:-/root/$NAME.tar.gz}
-SHA=1879b80cd520e726602c5c1156129275afcfc72a38601cd2f5dae1bf1bde69fd
+SHA=249d0089b5217dd20631bd319789cbc5e1a35d420b9c83553b9fd6822290ad5e
 URL=https://github.com
 KITROOT=/root/rc8kit
 KIT=$KITROOT/$NAME
