@@ -6,7 +6,20 @@ const BIND = process.env.BIND || '0.0.0.0';
 const OUT  = process.env.OUT_DIR || '/out';
 const SYN = process.env.SYNAPSE_URL || 'http://element-synapse-1:8008';
 const REC_USER = process.env.REC_USER || 'recorder';
-const REC_PASS = process.env.REC_PASS || 'PLACEHOLDER';
+// BACKPORT 0.2.0-rc1: the bot password is read from a read-only 0600 secret
+// file instead of the environment, so it never shows up in `docker inspect`
+// or in the rendered compose.json. The env fallback exists only for
+// compatibility with pre-existing installations.
+const PASSWORD_FILE = process.env.RECORDER_PASSWORD_FILE || '';
+function readPassword() {
+  if (PASSWORD_FILE) {
+    try { return fs.readFileSync(PASSWORD_FILE, 'utf8').replace(/\r?\n$/, ''); }
+    catch (e) { console.error('cannot read RECORDER_PASSWORD_FILE:', e.code); }
+  }
+  return process.env.REC_PASS || 'PLACEHOLDER';
+}
+const REC_PASS = readPassword();
+const RECORDER_API_TOKEN = process.env.RECORDER_API_TOKEN || '';
 const jobs = new Map();
 const TRACE = `${OUT}/stop-trace.log`;
 const trace = (...a) => { const line = `[${new Date().toISOString()}] [SRV] ${a.join(' ')}\n`; try { fs.appendFileSync(TRACE, line); } catch {} process.stdout.write(line); };
@@ -74,36 +87,37 @@ async function matrixHangup(room) {
 async function stopJob(job, room) {
   const file = job.file;
   trace(`STOP room=${room} file=${file}`);
-  try { job.proc.kill('SIGINT'); trace('SIGINT -> observer', job.proc.pid); } catch (e) { trace('SIGINT observer ОШИБКА:', e.message); }
+  try { job.proc.kill('SIGINT'); trace('SIGINT -> observer', job.proc.pid); } catch (e) { trace('SIGINT observer ERROR:', e.message); }
   await sleep(2000);
   let pids = await ffPids(file);
-  trace('ffmpeg pids:', pids.join(',') || '(нет)');
+  trace('ffmpeg pids:', pids.join(',') || '(none)');
   if (!pids.length) {
     try { fs.statSync(file); } catch {
-      trace('ffmpeg не запущен, файл не существует — быстрый выход');
+      trace('ffmpeg not running and file missing - fast exit');
       if (alive(job.proc.pid)) { try { job.proc.kill('SIGTERM'); } catch {} for (let _w=0; _w<10; _w++) { await sleep(1000); if (!alive(job.proc.pid)) break; } if (alive(job.proc.pid)) { try { job.proc.kill('SIGKILL'); trace('observer SIGKILL'); } catch {} } }
       await matrixHangup(room);
       return 0;
     }
     let dur = await fileDuration(file);
-    if (dur) { trace(`файл уже закрыт, длительность ${dur}s`); await matrixHangup(room); return dur; }
+    if (dur) { trace(`file already finalized, duration ${dur}s`); await matrixHangup(room); return dur; }
   }
-  for (const p of pids) { try { process.kill(p, 'SIGINT'); trace('SIGINT -> ffmpeg', p); } catch (e) { trace('ffmpeg', p, 'ОШИБКА:', e.message); } }
+  for (const p of pids) { try { process.kill(p, 'SIGINT'); trace('SIGINT -> ffmpeg', p); } catch (e) { trace('ffmpeg', p, 'ERROR:', e.message); } }
   let dur = 0;
   for (let i = 1; i <= 30; i++) {
     await sleep(1000);
     pids = await ffPids(file);
-    if (!pids.length) { dur = await fileDuration(file); if (dur) { trace(`файл закрыт за ${i}s, длительность ${dur}s`); break; } }
+    if (!pids.length) { dur = await fileDuration(file); if (dur) { trace(`file finalized in ${i}s, duration ${dur}s`); break; } }
     if (i === 15 && pids.length) { for (const p of pids) { try { process.kill(p,'SIGTERM'); trace('SIGTERM ->', p); } catch {} } }
   }
-  if (!dur) trace('ВНИМАНИЕ: файл не закрылся за 30s');
-  if (alive(job.proc.pid)) { trace('observer жив, SIGTERM'); try { job.proc.kill('SIGTERM'); } catch {} await sleep(3000); if (alive(job.proc.pid)) { try { job.proc.kill('SIGKILL'); trace('observer SIGKILL'); } catch {} } }
+  if (!dur) trace('WARNING: file was not finalized within 30s');
+  if (alive(job.proc.pid)) { trace('observer alive, SIGTERM'); try { job.proc.kill('SIGTERM'); } catch {} await sleep(3000); if (alive(job.proc.pid)) { try { job.proc.kill('SIGKILL'); trace('observer SIGKILL'); } catch {} } }
   await matrixHangup(room);
   return dur;
 }
 const server = http.createServer((req, res) => { let body = ''; req.on('data', c => body += c); req.on('end', async () => { const url = req.url.split('?')[0]; if (url !== '/health') trace(`REQ ${req.method} ${req.url} from=${req.socket.remoteAddress} body=${body.slice(0,200)}`); if (url === '/health') { const act = []; for (const [r, j] of jobs) act.push({room:r, file:j.file, seconds: Math.round((Date.now()-j.startedAt)/1000), observerAlive: alive(j.proc.pid)}); return json(res, 200, {status:'ok', active: act}); } let data = {}; try { data = body ? JSON.parse(body) : {}; } catch {} const room = data.room;
 if (url !== '/health' &&
-    req.headers.authorization !== 'Bearer ' + process.env.RECORDER_API_TOKEN)
+    !(req.headers['x-recorder-token'] === RECORDER_API_TOKEN && RECORDER_API_TOKEN) &&
+    req.headers.authorization !== 'Bearer ' + RECORDER_API_TOKEN)
   return json(res, 401, {error:'unauthorized'});
 if (room !== undefined &&
     (typeof room !== 'string' || !/^![^\s/]+$/.test(room)))

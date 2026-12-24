@@ -34,6 +34,29 @@ RECORDING_WORKERS=4
 # Publish all source files first, then paste the resulting full commit SHA.
 SOURCE_COMMIT=REPLACE_WITH_40_CHARACTER_COMMIT_SHA
 
+# Recording authentication: one-time Matrix OpenID tokens (X-Recorder-Openid).
+# on = verify every request against the homeserver (recommended); off = disable.
+OPENID_VERIFY=on
+
+# Minimum Matrix power level required to start/stop a recording (see also
+# the RECORDING_MIN_POWER_LEVEL line above; one definition is enough).
+
+# Bot accounts for the worker pool. Leave unset to let the installer derive
+# them from RECORDER_USER (bot-2..N get generated names). Passwords live in
+# 0600 files: RECORDER_BOT_PASSWORD_FILES=/root/secrets/bot-1.password,...
+# or RECORDER_BOT_PASSWORD_DIR=/root/secrets (bot-N.password per bot).
+# bash install.sh --import-secrets recovers passwords from an old install.
+#RECORDER_BOT_USERS=recorder,recpool2
+#RECORDER_BOT_PASSWORD_DIR=/root/secrets
+
+# Synapse privacy toggle: true = display-name search across all users.
+USER_DIRECTORY_SEARCH_ALL_USERS=false
+
+# Element Web integration: false (default) = official Module API module
+# (recommended); true = legacy HTML injection of the button (not supported
+# by this release's module flow).
+ELEMENT_MODULE_LEGACY=false
+
 # Optional staff directory: true = install after main stack readiness; false = skip.
 # Requires systemd >=250; administrative access token is prompted, never stored here.
 STAFF_DIRECTORY_ENABLED=false

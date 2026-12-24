@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,6 +16,15 @@ WORKERS = json.loads(os.environ['POOL_WORKERS'])
 SYNAPSE = os.environ.get('SYNAPSE_URL', 'http://synapse:8008')
 LOCK = threading.RLock()
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+# Atomic worker reservation (rc8): a worker's /health reports busy=true only
+# after Puppeteer actually joined the call, which takes seconds. Reserving
+# the worker here, inside the critical section, prevents two concurrent
+# starts from being handed the same worker.
+_reserved = {}          # worker url -> (room_id, reserved_at)
+ACTIVE_STATES = ("recording", "stopping", "processing")
+RESERVE_TTL = 900       # safety net, seconds
+RESERVE_GRACE = 120     # how long a reservation outlives its job
 
 def request(url, data=None, token=TOKEN, timeout=5):
     req = urllib.request.Request(url, data=None if data is None else json.dumps(data).encode(),
@@ -38,15 +48,20 @@ def snapshot():
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(WORKERS)) as pool:
         return list(pool.map(read, WORKERS))
 
-def invite(w, room, authorization):
-    if not authorization.startswith('Bearer '):
-        return 403, {'error': 'Matrix authorization required'}
-    token = authorization[7:]
-    path = SYNAPSE + '/_matrix/client/v3/rooms/' + urllib.parse.quote(room, safe='')
-    code, data = request(path + '/state/m.room.member/' + urllib.parse.quote(w['user_id'], safe=''), token=token, timeout=10)
-    if code == 200 and data.get('membership') in ('join', 'invite'):
-        return 200, {}
-    return request(path + '/invite', {'user_id': w['user_id']}, token=token, timeout=10)
+def reconcile_reservations(states, now):
+    """Drop reservations of jobs that left the active states. RESERVE_GRACE
+    keeps a reservation briefly after completion so a retry cannot
+    double-book the room on a worker that is still finalizing its file."""
+    for url in list(_reserved):
+        rid, ts = _reserved[url]
+        active_here = False
+        for _w, data in states:
+            if data and any(j.get('room') == rid for j in data['active']):
+                active_here = True
+                break
+        if not active_here and now - ts > RESERVE_GRACE:
+            _reserved.pop(url, None)
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -67,11 +82,15 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized(): return self.reply(401, {'error': 'unauthorized'})
         with LOCK:
             states = snapshot()
-        ready = sum(data is not None for _, data in states)
-        active = [dict(job, worker=w['name']) for w, data in states if data for job in data['active']]
-        self.reply(200 if ready == len(WORKERS) else 503,
-            {'status': 'ok' if ready == len(WORKERS) else 'degraded', 'active': active,
-             'workers': len(WORKERS), 'ready': ready})
+            now = time.time()
+            reconcile_reservations(states, now)
+            ready = sum(data is not None for _, data in states)
+            active = [dict(job, worker=w['name']) for w, data in states if data for job in data['active']]
+            reserved = [{'room': rid, 'worker': url} for url, (rid, _ts) in _reserved.items()]
+            self.reply(200 if ready == len(WORKERS) else 503,
+                {'status': 'ok' if ready == len(WORKERS) else 'degraded', 'active': active,
+                 'reserved': reserved,
+                 'workers': len(WORKERS), 'ready': ready})
     def do_POST(self):
         if not self.authorized(): return self.reply(401, {'error': 'unauthorized'})
         if self.path not in ('/start', '/stop'): return self.reply(404, {'error': 'not found'})
@@ -86,18 +105,28 @@ class Handler(BaseHTTPRequestHandler):
         # reconstructed from workers on every operation, including after restart.
         with LOCK:
             states = snapshot()
+            now = time.time()
+            reconcile_reservations(states, now)
             owners = [w for w, data in states if data and any(j.get('room') == room for j in data['active'])]
             if self.path == '/start':
                 if owners: return self.reply(409, {'error': 'recording already active'})
                 if any(data is None for _, data in states):
                     return self.reply(503, {'error': 'worker unavailable; allocation suspended'})
-                free = [w for w, data in states if not data['active']]
+                # A worker reserved for another room is skipped; a reservation
+                # older than RESERVE_TTL no longer blocks allocation.
+                free = [w for w, data in states
+                        if not data['active']
+                        and ((_reserved.get(w['url']) or (None, 0))[0] in (room, None)
+                             or now - (_reserved.get(w['url']) or (None, 0))[1] > RESERVE_TTL)]
                 if not free: return self.reply(409, {'error': 'all recording workers are busy'})
                 worker = free[0]
-                code, result = invite(worker, room, self.headers.get('X-Matrix-Authorization', ''))
-                if code != 200: return self.reply(code, {'error': 'cannot invite selected recorder', 'detail': result})
+                _reserved[worker['url']] = (room, now)
                 code, result = request(worker['url'] + '/start', obj, timeout=20)
-                # Never retry a timed-out start on another worker.
+                if code not in (200, 202):
+                    _reserved.pop(worker['url'], None)
+                    return self.reply(code, result)
+                # Never retry a timed-out start on another worker: the
+                # reservation stands and this start result is authoritative.
                 return self.reply(code, result)
             if len(owners) > 1: return self.reply(409, {'error': 'multiple workers own this room'})
             if not owners:
@@ -106,6 +135,7 @@ class Handler(BaseHTTPRequestHandler):
             code, result = request(owners[0]['url'] + '/stop', obj, timeout=80)
             if code == 200 and result.get('closed') is not True:
                 return self.reply(502, {'error': 'recording did not finalize', 'detail': result})
+            _reserved.pop(owners[0]['url'], None)
             return self.reply(code, result)
 
 if __name__ == '__main__':

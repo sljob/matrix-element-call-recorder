@@ -1,345 +1,724 @@
-import os, time, json, uuid, jwt, requests, hashlib, base64
-from flask import Flask, request, jsonify
+#!/usr/bin/env python3
+"""
+Recording controller for the monolithic Element stack.
+
+Backport 0.2.0-rc1 of addons/plugin-recorder-nginx 3.4.1-rc8. Changes
+against the previous monolith version:
+
+  * Authentication is a one-time Matrix OpenID token sent in the
+    X-Recorder-Openid header and verified through
+    /_matrix/federation/v1/openid/userinfo. The user access_token never
+    reaches the recording service in any form.
+  * Room permissions are checked with the service token of the bot
+    bound to the selected worker (its password comes from /run/secrets/bot-N.password).
+    Only that bot joins the room; otherwise bot #1 would join every room
+    and hold its E2EE keys.
+  * Worker selection is reserved atomically (_reserved): a worker /health
+    reports busy=true only after Puppeteer actually joined the call, and
+    without reservation two rooms could get the same worker (rc7/rc8 fix).
+  * _reconcile() is a NOOP: LiveKit Egress is not used, the state is
+    derived from the workers' own /health.
+  * Job state is kept in memory plus a JSON file: a controller restart
+    does not lose recordings.
+"""
+
+import json
+import os
+import threading
+import time
+
+import requests
+from flask import Flask, jsonify, request
+
+PLUGIN_VERSION = os.environ.get("PLUGIN_VERSION", "0.2.0-rc1")
+PORT = int(os.environ.get("PORT", "8765"))
+
+
+def _worker_urls():
+    """RECORDER_URLS (comma-separated list) wins; RECORDER_URL is one worker."""
+    raw = []
+    for key in ("RECORDER_URLS", "RECORDER_URL"):
+        value = os.environ.get(key, "") or ""
+        raw.extend(part.strip() for part in value.split(",") if part.strip())
+    seen, urls = set(), []
+    for url in raw:
+        url = url.rstrip("/")
+        if url and url not in seen:
+            seen.add(url)
+            urls.append(url)
+    return urls
+
+
+RECORDER_URLS = _worker_urls()
+TOKEN = ""
+if os.environ.get("RECORDER_TOKEN_FILE"):
+    try:
+        with open(os.environ["RECORDER_TOKEN_FILE"]) as fh:
+            TOKEN = fh.read().strip()
+    except OSError:
+        TOKEN = ""
+TOKEN = TOKEN or os.getenv("RECORDER_TOKEN", os.getenv("RECORDER_API_TOKEN", ""))
+ACCOUNTS = [a.strip() for a in os.environ.get("RECORDER_ACCOUNTS", "").split(",") if a.strip()]
+MIN_POWER = int(os.environ.get("RECORDING_MIN_POWER_LEVEL", "50"))
+DOMAIN = os.environ.get("DOMAIN", "")
+LANG = os.environ.get("INSTALL_LANGUAGE", "ru")
+OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "/out")
+STATE_FILE = os.environ.get("STATE_FILE", "/data/state.json")
+SYNAPSE_URL = os.environ.get("SYNAPSE_URL", "").rstrip("/")
+SYNAPSE_FEDERATION_URL = os.environ.get("SYNAPSE_FEDERATION_URL", SYNAPSE_URL).rstrip("/")
+CA = os.environ.get("TLS_CA_FILE", "")
+
+SESSION = requests.Session()
 app = Flask(__name__)
-LIVEKIT_URL = os.environ.get("LIVEKIT_URL", "http://matrix-livekit-server:7880")
-LIVEKIT_KEY = os.environ["LIVEKIT_KEY"]
-LIVEKIT_SECRET = os.environ["LIVEKIT_SECRET"]
-SYNAPSE_URL = os.environ.get("SYNAPSE_URL", "http://matrix-synapse:8008")
-RECORDER_URL = os.environ.get("RECORDER_URL", "http://172.21.0.1:8788")
-MIN_POWER_LEVEL = int(os.environ.get("RECORDING_MIN_POWER_LEVEL", "50"))
-STATE_FILE = "/data/state.json"
-RECORDER_API_TOKEN = os.environ["RECORDER_API_TOKEN"]
-RECORDER_USER_ID = os.environ["RECORDER_USER_ID"]
-OUT_DIR = "/out"
-def livekit_room_name(matrix_room_id):
-    local_part = matrix_room_id.split(':')[0]
-    slot_id = "m.call#ROOM"
-    raw = json.dumps([local_part, slot_id], separators=(',', ':'), ensure_ascii=False)
-    digest = hashlib.sha256(raw.encode('utf-8')).digest()
-    return base64.b64encode(digest).decode().rstrip('=')
-def _load_state():
-    if os.path.exists(STATE_FILE):
-        with open(STATE_FILE) as f: return json.load(f)
-    return {}
+_lock = threading.Lock()
+_jobs = {}              # room_id -> job dict
+_worker_busy = {}       # worker url -> room_id
+_reserved = {}         # worker url -> (room_id, reserved_at)
+ACTIVE_STATES = ("recording", "stopping", "processing")
+RESERVE_TTL = 900       # safety net, seconds
+RESERVE_GRACE = 120     # how long a reservation outlives its job
 
-def _installer_write_metadata(state):
-    import re
-    import tempfile
 
-    for room, entry in state.items():
-        if not isinstance(entry, dict):
+def verify_tls():
+    if CA and os.path.isfile(CA):
+        return CA
+    return True
+
+
+# --------------------------------------------------------------------------
+# caller identity: one-time OpenID token
+# --------------------------------------------------------------------------
+def identify():
+    """OpenID proof (X-Recorder-Openid) -> Matrix user id, or (None, http code)."""
+    proof = request.headers.get("X-Recorder-Openid", "")
+    if not proof or os.getenv("OPENID_VERIFY", "on") != "on":
+        return None, 401
+    try:
+        r = SESSION.get(SYNAPSE_FEDERATION_URL + "/_matrix/federation/v1/openid/userinfo",
+                        params={"access_token": proof}, timeout=5,
+                        verify=verify_tls(), allow_redirects=False)
+    except (OSError, ValueError, requests.RequestException) as exc:
+        app.logger.warning("openid verify failed: %s", exc)
+        return None, 503
+    if r.status_code in (401, 403):
+        return None, 401
+    if r.status_code != 200:
+        return None, 503
+    try:
+        uid = (r.json() or {}).get("sub")
+    except ValueError:
+        uid = None
+    if not isinstance(uid, str) or not uid.startswith("@"):
+        return None, 401
+    return uid, 200
+
+
+
+# --------------------------------------------------------------------------
+# service bot login: the password comes from a 0600 file only
+# --------------------------------------------------------------------------
+service_token = {}
+_service_lock = threading.Lock()
+
+
+def _bot_password(index):
+    path = os.environ.get("RECORDER_BOT_PASSWORD_DIR", "/run/secrets")
+    candidate = os.path.join(path, "bot-%d.password" % (index + 1))
+    try:
+        with open(candidate, encoding="utf-8") as fh:
+            value = fh.read().rstrip("\r\n")
+        if value:
+            return value
+    except OSError:
+        pass
+    return ""
+
+
+def _service_login(index):
+    """Service device token of bot #(index+1). One login per process for
+    each bot; on 429 wait Retry-After/retry_after_ms and retry exactly ONCE
+    (not in a loop: Synapse rate-limits repeated attempts)."""
+    with _service_lock:
+        cached = service_token.get(index)
+        if cached:
+            return cached
+        if index >= len(ACCOUNTS) or not SYNAPSE_URL:
+            return None
+        password = _bot_password(index)
+        if not password:
+            return None
+        payload = {"type": "m.login.password",
+                   "identifier": {"type": "m.id.user", "user": ACCOUNTS[index]},
+                   "password": password,
+                   "device_id": "RECORDER_AUTH_%d" % (index + 1)}
+        login = SESSION.post(SYNAPSE_URL + "/_matrix/client/v3/login", json=payload,
+                             timeout=8, verify=verify_tls())
+        if login.status_code == 429:
+            try:
+                body = login.json()
+            except ValueError:
+                body = {}
+            wait = (body or {}).get("retry_after_ms")
+            try:
+                wait = int(wait) / 1000.0 if wait is not None else float(login.headers.get("Retry-After") or 1.5)
+            except ValueError:
+                wait = 1.5
+            time.sleep(max(0.2, min(wait, 5.0)))
+            login = SESSION.post(SYNAPSE_URL + "/_matrix/client/v3/login", json=payload,
+                                 timeout=8, verify=verify_tls())
+        login.raise_for_status()
+        service_token[index] = login.json()["access_token"]
+        return service_token[index]
+
+
+def _invalidate(index, token):
+    with _service_lock:
+        if service_token.get(index) == token:
+            service_token.pop(index, None)
+
+
+def authorize(room, account_index=0):
+    """OpenID identity of the user plus room permission check.
+
+    The permission check runs as the bot that got the recording job
+    (account_index), not always bot #1. Only that bot joins the room:
+    otherwise bot #1 becomes a member of every recorded room, obtains
+    their E2EE keys, and its leave/invite during parallel recordings
+    breaks the other room.
+    """
+    from urllib.parse import quote
+    uid, code = identify()
+    if not uid:
+        return None, code
+    try:
+        for attempt in range(2):
+            token = _service_login(account_index)
+            if not token:
+                return None, 503
+            res = SESSION.post(SYNAPSE_URL + "/_matrix/client/v3/join/" + quote(room, safe=""),
+                               headers={"Authorization": "Bearer " + token}, json={},
+                               timeout=8, verify=verify_tls())
+            if res.status_code == 401:
+                _invalidate(account_index, token)
+                if attempt == 0:
+                    continue
+                return None, 503
+            if res.status_code == 403:
+                # invite-only room and the bot was not invited: permissions unverifiable
+                return (uid, (False, 0)), 200
+            if res.status_code not in (200, 201):
+                return None, 503
+            verdict = room_power(token, room, uid)
+            if verdict is None:
+                return None, 503
+            return (uid, verdict), 200
+    except (OSError, ValueError, IndexError, KeyError, requests.RequestException) as exc:
+        app.logger.warning("authorize failed: %s", exc)
+    return None, 503
+
+
+def room_power(token, room_id, user_id):
+    """(is_member, power_level) or None when it cannot be verified.
+
+    This check is what protects /start. The button computes the power level
+    locally for a nicer message, but that number comes from the browser and
+    is trivially forged - it can never be the only barrier.
+    None means "could not verify" and is treated as a denial.
+    """
+    import urllib.parse
+    quoted = urllib.parse.quote(room_id, safe="")
+    try:
+        state = SESSION.get(
+            "%s/_matrix/client/v3/rooms/%s/state/m.room.power_levels"
+            % (SYNAPSE_URL, quoted),
+            headers={"Authorization": "Bearer " + token}, timeout=6,
+            verify=verify_tls())
+        if state.status_code == 404:
+            return (False, 0)
+        if state.status_code != 200:
+            return None
+        levels = state.json() or {}
+
+        member = SESSION.get(
+            "%s/_matrix/client/v3/rooms/%s/state/m.room.member/%s"
+            % (SYNAPSE_URL, quoted, urllib.parse.quote(user_id, safe="")),
+            headers={"Authorization": "Bearer " + token}, timeout=6,
+            verify=verify_tls())
+        if member.status_code != 200:
+            return (False, 0)
+        if (member.json() or {}).get("membership") != "join":
+            return (False, 0)
+
+        users = levels.get("users") or {}
+        pl = users.get(user_id)
+        if not isinstance(pl, (int, float)):
+            pl = levels.get("users_default", 0)
+        return (True, int(pl))
+    except (requests.RequestException, ValueError) as exc:
+        app.logger.warning("power level check failed: %s", exc)
+        return None
+
+
+
+# --------------------------------------------------------------------------
+# workers: /health -> {status, active:[{room,...}]}; start/stop under token
+# --------------------------------------------------------------------------
+def worker_health(url, timeout=3):
+    """Monolith worker: busy=true only while active is not empty."""
+    try:
+        r = SESSION.get(url + "/health", timeout=timeout, verify=verify_tls())
+        if r.status_code == 200:
+            data = r.json()
+            active = data.get("active") or []
+            return {"busy": bool(active),
+                    "active_rooms": [j.get("room") for j in active if j.get("room")]}
+    except requests.RequestException:
+        pass
+    return None
+
+
+def worker_status(url, room_id, timeout=3):
+    """POST /status {room} -> {room, recording} on a monolith worker."""
+    try:
+        r = SESSION.post(url + "/status", json={"room": room_id}, timeout=timeout,
+                        verify=verify_tls(), headers=_worker_headers())
+        if r.status_code == 200:
+            return r.json()
+    except requests.RequestException:
+        pass
+    return None
+
+
+def _worker_headers():
+    headers = {}
+    if TOKEN:
+        headers["Authorization"] = "Bearer " + TOKEN
+        headers["X-Recorder-Token"] = TOKEN
+    return headers
+
+
+def worker_post(url, path, payload=None, timeout=8):
+    try:
+        r = SESSION.post(url + path, json=payload or {}, timeout=timeout,
+                         verify=verify_tls(), headers=_worker_headers())
+        return r.status_code, (r.json() if r.content else {})
+    except requests.RequestException as exc:
+        return 0, {"error": str(exc)}
+
+
+def pick_worker(room_id):
+    """(url, health) of a free worker; the worker is RESERVED for this room.
+
+    A worker /health reports busy=true only once Puppeteer actually joined
+    the call - seconds later. Checking one flag let two concurrent starts
+    pick the same worker, so selection is transactional here:
+    _reserved[url] = (room_id, ts) is written while start() holds _lock, and
+    a worker reserved for another room is skipped. Stale reservations are
+    dropped once the job leaves the active states; RESERVE_TTL is a safety net.
+    """
+    now = time.time()
+
+    # 1. drop reservations of jobs that are no longer running
+    for url in list(_reserved):
+        rid, ts = _reserved[url]
+        job = _jobs.get(rid) or {}
+        if job.get("state") not in ACTIVE_STATES and now - ts > RESERVE_GRACE:
+            _reserved.pop(url, None)
+    for url, rid in list(_worker_busy.items()):
+        if (_jobs.get(rid) or {}).get("state") not in ACTIVE_STATES:
+            _worker_busy.pop(url, None)
+
+    # 2. pick a worker with no busy flag and no foreign reservation
+    free = []
+    for url in RECORDER_URLS:
+        h = worker_health(url)
+        if not h:
             continue
-        filename = os.path.basename(entry.get("file") or "")
-        if not re.fullmatch(r"rec-\d+\.mp4", filename):
+        rid = _worker_busy.get(url)
+        if rid and rid != room_id:
             continue
-        if not isinstance(room, str) or not room.startswith("!"):
-            raise ValueError("Invalid recording room ID")
+        held = _reserved.get(url)
+        if held and held[0] != room_id and now - held[1] <= RESERVE_TTL:
+            continue
+        if h.get("busy") is not False:
+            continue
+        free.append((url, h))
+    if not free:
+        return None, None
 
-        destination = os.path.join(OUT_DIR, filename[:-4] + ".meta")
-        data = {
-            "room_id": room,
-            "started_at": entry.get("started_at"),
-            "ended_at": entry.get("ended_at"),
-            "started_by": entry.get("started_by"),
-        }
-        fd, temporary = tempfile.mkstemp(
-            prefix=".recording-meta-", dir=OUT_DIR
-        )
+    url = free[0][0]
+    _reserved[url] = (room_id, now)
+    app.logger.info("pick_worker: room=%s -> %s (reserved)", room_id, url)
+    return free[0]
+
+
+def release_worker(url, room_id):
+    """Release the pick_worker() reservation when start() gives up.
+
+    For "bot not in the room" the reservation is kept ON PURPOSE: the button
+    invites exactly the bot named by the 403 and the retry must land on
+    the same worker. Any other failure releases the worker immediately,
+    not on the grace timer.
+    """
+    with _lock:
+        held = _reserved.get(url)
+        if held and held[0] == room_id:
+            _reserved.pop(url, None)
+
+
+# --------------------------------------------------------------------------
+# job state
+# --------------------------------------------------------------------------
+def persist():
+    try:
+        tmp = STATE_FILE + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(_jobs, fh)
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        pass
+
+
+def load_state():
+    global _jobs
+    if os.path.isfile(STATE_FILE):
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, ensure_ascii=False)
-                handle.flush()
-                os.fchmod(handle.fileno(), 0o644)
-            os.replace(temporary, destination)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+            with open(STATE_FILE, encoding="utf-8") as fh:
+                _jobs = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            _jobs = {}
 
-def _save_state(s):
-    _installer_write_metadata(s)
-    with open(STATE_FILE + ".tmp", "w") as f: json.dump(s, f)
-    os.replace(STATE_FILE + ".tmp", STATE_FILE)
-def make_service_token():
-    now = int(time.time())
-    payload = {"iss": LIVEKIT_KEY, "sub": "recording-controller", "iat": now, "nbf": now, "exp": now + 600, "video": {"roomRecord": True}}
-    return jwt.encode(payload, LIVEKIT_SECRET, algorithm="HS256")
-def _reconcile(room, state):
-    entry = state.get(room)
-    if entry and entry.get("status") == "active":
-        rr = requests.get(RECORDER_URL + "/health",
-            headers={"Authorization": "Bearer " + RECORDER_API_TOKEN},
-            timeout=15)
-        rr.raise_for_status()
-        active = {j.get("room") for j in rr.json().get("active", [])}
-        if room not in active:
-            entry["status"] = "finished"
-            _save_state(state)
-    return state
-def check_auth(room_id):
-    auth = request.headers.get("Authorization", "")
-    if not auth.startswith("Bearer "): return False, "missing matrix access token"
-    token = auth.split(" ", 1)[1]
+
+def _published(job):
+    """The published file is visible to the controller: OUTPUT_DIR mounts public."""
+    base = os.path.basename((job.get("file") or "").replace(".mp4", ""))
+    if not base:
+        return False
+    return os.path.isfile(os.path.join(OUTPUT_DIR, base + "_web.mp4"))
+
+
+def _write_meta(job):
+    """Recording metadata into public: room_id, timestamps, initiator."""
+    base = os.path.basename((job.get("file") or "").replace(".mp4", ""))
+    if not base:
+        return
     try:
-        who = requests.get(f"{SYNAPSE_URL}/_matrix/client/v3/account/whoami", headers={"Authorization": f"Bearer {token}"}, timeout=10)
-        if who.status_code != 200: return False, "invalid matrix access token"
-        user_id = who.json().get("user_id")
-        state_ev = requests.get(f"{SYNAPSE_URL}/_matrix/client/v3/rooms/{room_id}/state", headers={"Authorization": f"Bearer {token}"}, timeout=10)
-        if state_ev.status_code == 200:
-            for ev in state_ev.json():
-                if ev.get("type") == "m.room.create":
-                    creator = ev.get("sender")
-                    if creator == user_id: return True, user_id
-                    break
-        pl = requests.get(f"{SYNAPSE_URL}/_matrix/client/v3/rooms/{room_id}/state/m.room.power_levels", headers={"Authorization": f"Bearer {token}"}, timeout=10)
-        if pl.status_code != 200: return False, "cannot read power levels"
-        data = pl.json()
-        users = data.get("users", {})
-        default_pl = data.get("users_default", 0)
-        user_pl = users.get(user_id, default_pl)
-        if user_pl < MIN_POWER_LEVEL: return False, f"insufficient power level ({user_pl} < {MIN_POWER_LEVEL})"
-        return True, user_id
-    except requests.RequestException as e: return False, f"auth check failed: {e}"
-@app.route("/health", methods=["GET"])
-def health(): return jsonify({"status": "ok"})
-@app.route("/api/record/start", methods=["POST"])
-def start_record():
-    data = request.json or {}
-    room = data.get("room")
-    if not room: return jsonify({"error": "room is required"}), 400
-    ok, info = check_auth(room)
-    if not ok: return jsonify({"error": f"forbidden: {info}"}), 403
-    state = _load_state()
-    state = _reconcile(room, state)
-    if room in state and state[room].get("status") == "active":
-        return jsonify({"error": "recording already active", "egress_id": state[room]["egress_id"]}), 409
-    ts = int(time.time())
-    lk_room = livekit_room_name(room)
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+        data = {"room_id": job.get("room"),
+                "started_at": job.get("startedAt"),
+                "ended_at": job.get("endedAt"),
+                "started_by": job.get("startedBy")}
+        tmp = os.path.join(OUTPUT_DIR, base + ".meta.tmp")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(OUTPUT_DIR, base + ".meta"))
+    except OSError:
+        pass
+
+
+def _reconcile():
+    """Intentionally a NOOP: LiveKit Egress is not used, the workers' /health
+    already carries the truth. The hook is kept so that "no Egress
+    synchronization" is not "fixed" back."""
+    return None
+
+
+# --------------------------------------------------------------------------
+# routes
+# --------------------------------------------------------------------------
+@app.get("/health")
+@app.get("/api/health")
+def health():
+    """Liveness for Traefik plus an honest picture of the workers.
+
+    Always 200 while the process lives, even when every worker is down: the
+    button and acceptance distinguish "no controller" (502) from "controller
+    alive, no recorder" (200 + worker_unavailable=true).
+    """
+    if request.path == "/health":
+        return jsonify({"ok": True, "status": "ok"})
+    workers, reasons = [], []
+    for url in RECORDER_URLS:
+        h = worker_health(url)
+        if not h:
+            reasons.append("worker %s: no answer on /health" % url)
+        workers.append({"url": url, "ok": bool(h), "busy": (h or {}).get("busy"),
+                        "active_rooms": (h or {}).get("active_rooms", [])})
+    if not RECORDER_URLS:
+        reasons.append("RECORDER_URLS/RECORDER_URL is empty; start/stop will fail")
+    elif not any(w["ok"] for w in workers):
+        reasons.append("no worker reachable from the controller network")
     try:
-        rr = requests.post(f"{RECORDER_URL}/start", json={"room": room},
-            headers={"Authorization": "Bearer " + RECORDER_API_TOKEN, "X-Matrix-Authorization": request.headers.get("Authorization", "")}, timeout=90)
-        if rr.status_code != 200: return jsonify({"error": "recorder error", "detail": rr.text}), (rr.status_code if rr.status_code in (403,409,503) else 502)
-        egress_id = f"rec-{ts}"
-        filename = os.path.basename((rr.json() or {}).get("file", f"{ts}.mp4"))
-    except requests.RequestException as e:
-        return jsonify({"error": f"recorder unreachable: {type(e).__name__}: {e}"}), 502
-    state[room] = {"egress_id": egress_id, "status": "active", "file": filename, "started_by": info, "started_at": ts, "livekit_room_name": lk_room}
-    _save_state(state)
-    return jsonify({"egress_id": egress_id, "file": filename, "status": "started", "livekit_room_name": lk_room})
-@app.route("/api/record/stop", methods=["POST"])
-def stop_record():
-    data = request.json or {}
-    room = data.get("room")
-    if not room: return jsonify({"error": "room is required"}), 400
-    ok, info = check_auth(room)
-    if not ok: return jsonify({"error": f"forbidden: {info}"}), 403
-    state = _load_state()
-    state = _reconcile(room, state)
-    entry = state.get(room)
-    if not entry: return jsonify({"error": "no recording found for this room"}), 404
-    if entry.get("status") != "active":
-        return jsonify({"status": entry.get("status", "stopped"), "file": entry.get("file"), "note": "recording was already stopped"})
-    try:
-        rr = requests.post(f"{RECORDER_URL}/stop", json={"room": room}, headers={"Authorization": "Bearer " + RECORDER_API_TOKEN}, timeout=110)
-        status, text = rr.status_code, rr.text
-    except requests.RequestException as e:
-        status, text = 502, f"recorder unreachable: {type(e).__name__}: {e}"
-    if status not in (200, 404):
-        return jsonify({"error": "recorder error", "detail": text}), 502
-    entry["status"] = "stopped"
-    entry["ended_at"] = int(time.time())
-    state[room] = entry
-    _save_state(state)
-    return jsonify({"status": "stopped", "file": entry["file"]})
-@app.route("/api/record/status", methods=["GET"])
-def status_record():
-    room = request.args.get("room")
-    state = _load_state()
-    if room:
-        state = _reconcile(room, state)
-        return jsonify(state.get(room, {"status": "inactive"}))
-    return jsonify(state)
-@app.route("/files/<path:filename>", methods=["GET"])
-def get_file(filename):
-    from flask import send_from_directory
-    return send_from_directory(OUT_DIR, filename, as_attachment=True)
+        r = SESSION.get(SYNAPSE_URL + "/_matrix/client/versions", timeout=3, verify=verify_tls())
+        online = r.ok and bool(r.json().get("versions"))
+    except (requests.RequestException, ValueError):
+        online = False
+    return jsonify({
+        "auth_mode": "openid",
+        "ok": True,
+        "status": "ok",
+        "ready": online and bool(TOKEN)
+        and os.getenv("OPENID_VERIFY", "on") == "on"
+        and bool(workers) and all(w["ok"] for w in workers),
+        "synapse_online": online,
+        "service": "recording-controller",
+        "version": PLUGIN_VERSION,
+        "domain": DOMAIN,
+        "lang": LANG,
+        "min_power_level": MIN_POWER,
+        "worker_unavailable": not any(w["ok"] for w in workers),
+        "workers": workers,
+        "diagnostics": reasons,
+        "active_jobs": sum(1 for j in _jobs.values() if j.get("state") in ACTIVE_STATES),
+    })
 
 
-import requests as _acl_http
-from urllib.parse import quote as _acl_quote
-from flask import abort as _acl_abort, g as _acl_g
+@app.get("/api/version")
+def version():
+    return jsonify({"service": "recording-controller", "version": PLUGIN_VERSION,
+                    "api": ["/api/health", "/api/version", "/api/config",
+                            "/api/record/start", "/api/record/stop",
+                            "/api/record/status"]})
 
-def _acl_get(token, path):
-    try:
-        response = _acl_http.get(
-            SYNAPSE_URL.rstrip("/") + path,
-            headers={"Authorization": "Bearer " + token},
-            timeout=10,
-        )
-    except _acl_http.RequestException:
-        _acl_abort(503, description="Matrix temporarily unavailable")
-    if response.status_code == 401:
-        _acl_abort(401, description="Matrix session expired")
-    return response
 
-def _acl_identity(token):
-    cached = getattr(_acl_g, "_recording_identity", None)
-    if cached and cached[0] == token:
-        return cached[1], cached[2]
+@app.get("/api/config")
+def config():
+    return jsonify(bots=ACCOUNTS, minPowerLevel=MIN_POWER, lang=LANG,
+                   auth_mode="openid")
 
-    response = _acl_get(token, "/_matrix/client/v3/account/whoami")
-    if response.status_code != 200:
-        _acl_abort(503, description="Cannot verify Matrix identity")
-    try:
-        uid = response.json()["user_id"]
-        if not isinstance(uid, str) or not uid.startswith("@"):
-            raise ValueError()
-    except (ValueError, KeyError, TypeError):
-        _acl_abort(503, description="Invalid Matrix identity response")
 
-    response = _acl_get(
-        token, "/_synapse/admin/v2/users/" + _acl_quote(uid, safe="")
-    )
-    if response.status_code == 200:
-        try:
-            admin = response.json().get("admin") is True
-        except (ValueError, AttributeError):
-            _acl_abort(503, description="Invalid administrator response")
-    elif response.status_code == 403:
-        admin = False
-    else:
-        _acl_abort(503, description="Cannot verify server administrator")
-
-    _acl_g._recording_identity = (token, uid, admin)
-    return uid, admin
-
-def _acl_joined(token):
-    cached = getattr(_acl_g, "_recording_joined", None)
-    if cached and cached[0] == token:
-        return cached[1]
-    response = _acl_get(token, "/_matrix/client/v3/joined_rooms")
-    if response.status_code != 200:
-        _acl_abort(503, description="Cannot verify room membership")
-    try:
-        rooms = response.json()["joined_rooms"]
-        if not isinstance(rooms, list):
-            raise ValueError()
-        if not all(isinstance(room, str) for room in rooms):
-            raise ValueError()
-    except (ValueError, KeyError, TypeError):
-        _acl_abort(503, description="Invalid membership response")
-    result = set(rooms)
-    _acl_g._recording_joined = (token, result)
-    return result
-
-def _acl_power(token, uid, room):
-    if not isinstance(room, str) or not room.startswith("!"):
-        return 0
-    # Не использовать исторический state после выхода из комнаты.
-    if room not in _acl_joined(token):
-        return 0
-
-    cache = getattr(_acl_g, "_recording_powers", None)
-    if cache is None:
-        cache = {}
-        _acl_g._recording_powers = cache
-    key = (token, uid, room)
-    if key in cache:
-        return cache[key]
-
-    response = _acl_get(
-        token, "/_matrix/client/v3/rooms/"
-        + _acl_quote(room, safe="") + "/state"
-    )
-    if response.status_code == 403:
-        return 0
-    if response.status_code != 200:
-        _acl_abort(503, description="Cannot verify room permissions")
-    try:
-        events = response.json()
-        if not isinstance(events, list):
-            raise ValueError()
-        state = {
-            (event["type"], event.get("state_key", "")): event
-            for event in events if isinstance(event, dict)
-        }
-        create = state.get(("m.room.create", ""), {})
-        content = create.get("content", {})
-        version = str(content.get("room_version", "1"))
-        creator = create.get("sender") or content.get("creator")
-        power_event = state.get(("m.room.power_levels", ""))
-        creators = {creator}
-        if version == "12":
-            creators.update(content.get("additional_creators", []))
-
-        if version == "12" and uid in creators:
-            level = float("inf")
-        elif power_event is None:
-            level = 100 if uid == creator else 0
+def poll_job(room_id):
+    """Current job state. The worker has answered, the publisher not yet:
+    finished is assigned once the file appears in public."""
+    job = _jobs.get(room_id)
+    if not job:
+        return {"state": "idle", "room": room_id}
+    if job.get("state") in ("finished", "error"):
+        return job
+    url = job.get("worker")
+    if job.get("state") == "recording" and url:
+        h = worker_health(url)
+        active = (h or {}).get("active_rooms") or []
+        if room_id in active:
+            pass                            # still recording
+        elif _published(job):
+            job["state"] = "finished"
+            job.setdefault("endedAt", int(time.time()))
+            _write_meta(job)
         else:
-            power = power_event["content"]
-            level = power.get("users", {}).get(
-                uid, power.get("users_default", 0)
-            )
-            if type(level) is not int:
-                if isinstance(level, str) and level.lstrip("-").isdigit():
-                    level = int(level)
-                else:
-                    level = 0
-    except (ValueError, KeyError, TypeError, AttributeError):
-        _acl_abort(503, description="Invalid room permissions")
-    # Кэш действует только в пределах текущего HTTP-запроса.
-    cache[key] = level
-    return level
+            job["state"] = "processing"      # worker finished, publisher working
+    elif job.get("state") == "stopping":
+        if _published(job):
+            job["state"] = "finished"
+            _write_meta(job)
+    elif job.get("state") == "processing":
+        if _published(job):
+            job["state"] = "finished"
+    # A worker timeout is not proof of the end: ownership is preserved,
+    # polling resumes on its own and a second start cannot double-record.
+    persist()
+    return job
 
-def check_auth(room_id):
-    authorization = request.headers.get("Authorization", "")
-    if not authorization.startswith("Bearer "):
-        return False, "missing Matrix access token"
-    token = authorization[7:].strip()
-    if not token:
-        return False, "missing Matrix access token"
-    uid, admin = _acl_identity(token)
-    if admin or _acl_power(token, uid, room_id) >= 50:
-        return True, uid
-    return False, "room administrator power level >= 50 required"
+
+_LEGACY_STATUS = {"recording": "active", "stopping": "active", "processing": "active",
+                  "finished": "finished", "published": "finished",
+                  "idle": "inactive", "error": "stopped", "stopped": "stopped"}
+
+
+@app.get("/api/record/status")
+def status():
+    """Always answers with the state of the room that was asked about.
+
+    Returns both state and status: the module reads status, the legacy button
+    expected status from {active,inactive,finished,stopped}.
+    """
+    room_id = (request.args.get("room") or request.args.get("roomId")
+               or request.args.get("room_id") or "")
+    _reconcile()
+    if not room_id:
+        return jsonify({
+            "ok": True, "state": "idle", "status": "inactive", "room": "",
+            "rows": list(_jobs.values()),
+            "active": [j for j in _jobs.values() if j.get("state") in ACTIVE_STATES],
+        })
+    with _lock:
+        body = dict(poll_job(room_id))
+    body["ok"] = True
+    body["room"] = room_id
+    state = body.setdefault("state", "idle")
+    body.setdefault("status", _LEGACY_STATUS.get(state, "inactive"))
+    return jsonify(body)
+
+
+@app.post("/api/record/start")
+def start():
+    data = request.get_json(silent=True) or {}
+    room_id = data.get("roomId") or data.get("room_id") or data.get("room")
+    if not room_id:
+        return jsonify({"ok": False, "error": "roomId required"}), 400
+
+    # Identity first: an unauthenticated caller learns nothing about the pool.
+    caller, code = identify()
+    if not caller:
+        return jsonify(ok=False, error="openid identity required"), code
+
+    with _lock:
+        if room_id in _jobs:
+            poll_job(room_id)
+        existing = _jobs.get(room_id)
+        if existing and existing.get("state") in ACTIVE_STATES:
+            return jsonify({"ok": True, "state": existing["state"],
+                            "status": _LEGACY_STATUS.get(existing["state"], "active"),
+                            "note": "already active"}), 200
+
+        url, _h = pick_worker(room_id)
+        if not url:
+            return jsonify({
+                "ok": False, "error": "no idle recorder",
+                "error_text": "all recorders are busy, try again later",
+                "workers_busy": [u for u in RECORDER_URLS if (worker_health(u) or {}).get("busy")],
+            }), 503
+
+    # Permissions are checked by the bot of the selected worker (its position
+    # in RECORDER_URLS), not always bot #1.
+    account_index = RECORDER_URLS.index(url) if url in RECORDER_URLS else 0
+    auth, code = authorize(room_id, account_index)
+    if not auth:
+        release_worker(url, room_id)
+        return jsonify(ok=False, error="invalid identity or cannot verify room permissions"), code
+    user_id, verdict = auth
+    is_member, power = verdict
+    if not is_member:
+        # The reservation is NOT released: the button invites exactly this bot
+        # and the retry must land on the same worker.
+        return jsonify({"ok": False, "error": "not a room member",
+                        "invite": ACCOUNTS[account_index],
+                        "hint": "invite this recorder account into the room"}), 403
+    if power < MIN_POWER:
+        release_worker(url, room_id)
+        return jsonify({"ok": False, "error": "power level too low",
+                        "error_text": "You do not have permission to control recordings",
+                        "required": MIN_POWER, "actual": power}), 403
+
+    with _lock:
+        existing = _jobs.get(room_id)
+        if existing and existing.get("state") in ACTIVE_STATES:
+            return jsonify({"ok": True, "state": existing["state"],
+                            "status": _LEGACY_STATUS.get(existing["state"], "active"),
+                            "note": "already active"}), 200
+        code, body = worker_post(url, "/start", {"room": room_id})
+        if code not in (200, 202):
+            held = _reserved.get(url)
+            if held and held[0] == room_id:
+                _reserved.pop(url, None)
+            return jsonify({"ok": False, "error": "worker rejected start",
+                            "worker": url, "detail": body}), 502
+
+        _worker_busy[url] = room_id
+        _jobs[room_id] = {
+            "room": room_id,
+            "worker": url,
+            "file": body.get("file"),
+            "state": "recording",
+            "startedAt": int(time.time()),
+            "startedBy": user_id,
+        }
+        _write_meta(_jobs[room_id])
+        persist()
+        app.logger.info("recording started room=%s worker=%s", room_id, url)
+        return jsonify({"ok": True, "state": "recording", "status": "active",
+                        "worker": url, "file": body.get("file")}), 202
+
+
+@app.post("/api/record/stop")
+def stop():
+    data = request.get_json(silent=True) or {}
+    room_id = data.get("roomId") or data.get("room_id") or data.get("room")
+    if not room_id:
+        return jsonify({"ok": False, "error": "roomId required"}), 400
+
+    caller, code = identify()
+    if not caller:
+        return jsonify(ok=False, error="openid identity required"), code
+    with _lock:
+        job = _jobs.get(room_id)
+        owner = RECORDER_URLS.index(job.get("worker")) \
+            if job and job.get("worker") in RECORDER_URLS else 0
+    auth, code = authorize(room_id, owner)
+    if not auth:
+        return jsonify(ok=False, error="invalid identity or cannot verify room permissions"), code
+    user_id, verdict = auth
+    is_member, power = verdict
+    if not is_member:
+        return jsonify({"ok": False, "error": "not a room member"}), 403
+
+    with _lock:
+        job = _jobs.get(room_id)
+        if not job:
+            return jsonify({"ok": False, "error": "no active recording for this room"}), 404
+        # The starter may stop it; anyone else needs the same power level
+        # as required to start. Knowing the room id is not enough.
+        if job.get("startedBy") not in (user_id, "") and power < MIN_POWER:
+            return jsonify({"ok": False, "error": "power level too low",
+                            "error_text": "You do not have permission to control recordings"}), 403
+        if job.get("state") not in ("recording", "stopping"):
+            return jsonify(ok=False, error="job not active"), 409
+        url = job.get("worker")
+        code, body = worker_post(url, "/stop", {"room": room_id})
+        if code not in (200, 202):
+            return jsonify({"ok": False, "error": "worker rejected stop",
+                            "detail": body}), 502
+        job["state"] = "stopping"
+        job.setdefault("endedAt", int(time.time()))
+        _write_meta(job)
+        persist()
+        app.logger.info("recording stopping room=%s worker=%s", room_id, url)
+        return jsonify({"ok": True, "state": "stopping", "status": "active",
+                        "file": job.get("file"),
+                        "durationSeconds": body.get("durationSeconds")}), 202
+
 
 @app.before_request
-def _installer_protect_controller():
-    # Старый маршрут позволял обходить recordings-auth.
+def _protect_controller():
+    # The legacy route allowed bypassing recordings-auth.
     if request.path == "/files" or request.path.startswith("/files/"):
-        _acl_abort(403)
-    if request.path == "/api/record/status":
-        room = request.args.get("room")
-        if not room:
-            _acl_abort(403)
-        allowed, reason = check_auth(room)
-        if not allowed:
-            _acl_abort(403, description=reason)
+        from flask import abort
+        abort(403)
 
 
-
-# CONTROLLER_HTTP_ERRORS_JSON_V1
+# JSON errors: the button parses JSON and must never see werkzeug HTML.
+import json as _json
 from werkzeug.exceptions import HTTPException as _ControllerHTTPException
+
 
 @app.errorhandler(_ControllerHTTPException)
 def _controller_http_error(error):
     response = error.get_response()
     code = response.status_code
     messages = {
-        400: "Некорректный запрос",
-        401: "Сессия недействительна. Войдите в Element заново",
-        403: "Недостаточно прав для управления записью",
-        404: "Ресурс API не найден",
-        405: "Метод запроса не поддерживается",
-        503: "Не удалось проверить права. Matrix временно недоступен",
+        400: "Bad request",
+        401: "Session is invalid. Sign in to Element again",
+        403: "You do not have permission to control recordings",
+        404: "API resource not found",
+        405: "Request method is not supported",
+        503: "Could not verify permissions. Matrix is temporarily unavailable",
     }
-    response.set_data(json.dumps({
+    response.set_data(_json.dumps({
         "error": messages.get(code, error.name), "status": code,
     }, ensure_ascii=False))
     response.content_type = "application/json; charset=utf-8"
     response.headers["Cache-Control"] = "no-store"
     return response
 
+
+load_state()
+
 if __name__ == "__main__":
-    os.makedirs("/data", exist_ok=True)
-    app.run(host="0.0.0.0", port=8765, threaded=False)
+    app.logger.info("controller: %d workers, min power %d, auth=openid",
+                    len(RECORDER_URLS), MIN_POWER)
+    app.run(host="0.0.0.0", port=PORT, threaded=True)
+
+
+

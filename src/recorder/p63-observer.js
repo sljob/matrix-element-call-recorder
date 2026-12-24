@@ -137,10 +137,10 @@ await page.evaluateOnNewDocument((hs, tok, uid, did, lkInt) => {
   }
 }, HS, accessToken, userId, deviceId, LK_INT);
 
-// LOAD V08 — сразу в комнату, без главной страницы
+// LOAD V08 - join the call room directly, no landing page
 console.log('[CONFIG] LiveKit internal: ' + LK_INT);
 
-// MATRIX API V08 — sync пропущен, ROOM_ID задан
+// MATRIX API V08 - /sync skipped, ROOM_ID is given
 const ROOM = ROOM_ID;
 console.log('[ROOM] ' + ROOM);
 if (!ROOM) { console.log('[FATAL] No room'); process.exit(1); }
@@ -182,7 +182,7 @@ async function clickJoinButtons() {
 await clickJoinButtons();
 await sleep(1000);
 
-// OBSERVER_FAST_JOIN_V07 — без повторного клика
+// OBSERVER_FAST_JOIN_V07 - no second click
 let currentPage = page;
 try {
   const pages = await browser.pages();
@@ -248,7 +248,7 @@ for (let i = 0; i < WAIT_V && !__sigReceived; i += 5) {
   }
   if (snap.remote > 0) { gotRemote = true; finalSnap = snap; break; }
   if (!REQ_REMOTE && (i+5) >= MIN_WAIT) {
-    console.log('[GATE] remote video нет, пишу экран+звук');
+    console.log('[GATE] no remote video, recording screen+audio');
     gotRemote = true; finalSnap = snap; break;
   }
   finalSnap = snap;
@@ -259,12 +259,12 @@ try { await currentPage.screenshot({path:`${OUT}/p56-02-before-rec.png`}); } cat
   console.log('[SNAP2] Error: ' + e.message.slice(0,100));
 }
 
-// RECORD — ВАРИАНТ B: композиция видео через page.screenshot, x11grab removed
-// ==== E3: ЗАХВАТ В ФАЙЛ ====
+// RECORD - variant B: video composed via page.screenshot, x11grab removed
+// ==== E3: capture to file ====
 if (gotRemote && !__sigReceived) {
   const SECS = parseInt(process.env.RECORD_SECS || '30', 10);
   const outFile = process.env.OUT_FILE || `${OUT}/rec-${Date.now()}.mp4`;
-  console.log(`[REC] Запись ${SECS}s -> ${outFile}`);
+  console.log(`[REC] recording ${SECS}s -> ${outFile}`);
   console.log(`[REC_FILE] ${outFile}`);
   const ff = spawn('ffmpeg', [
     '-nostats','-loglevel','warning','-progress','/out/ffprogress.log','-thread_queue_size','1024','-f','x11grab','-draw_mouse','0','-video_size','1280x720',
@@ -278,7 +278,7 @@ if (gotRemote && !__sigReceived) {
     '-y',outFile
   ], {stdio:['pipe','ignore','pipe']});
 
-  // FF_DRAIN: без чтения пайпов ffmpeg блокируется на 64 КБ буфере
+  // FF_DRAIN: without pipe readers ffmpeg stalls on the 64 KB buffer
   if (ff.stdout) { ff.stdout.resume(); ff.stdout.on('data', () => {}); }
   if (ff.stderr) {
     ff.stderr.resume();
@@ -292,7 +292,7 @@ if (gotRemote && !__sigReceived) {
     const m = s.match(/frame=\s*(\d+)/);
     if (m && parseInt(m[1],10) % 100 === 0) console.log(`[REC] frame=${m[1]}`);
   });
-  // ==== ОСТАНОВКА: единая точка, без дублей ====
+  // ==== STOP: single entry point, no duplicates ====
   const stopLog = (m) => {
     const s = `[${new Date().toISOString()}] [OBS] ${m}\n`;
     try { fs.appendFileSync('/out/stop-trace.log', s); } catch (e) {}
@@ -301,25 +301,25 @@ if (gotRemote && !__sigReceived) {
   let stopping = false;
   const stopAll = (why) => {
     if (stopping) return; stopping = true;
-    stopLog('СТОП: ' + why);
+    stopLog('STOP: ' + why);
     try { ff.stdin.write('q'); stopLog('ffmpeg <- q'); }
-    catch (e) { stopLog('stdin q ОШИБКА: ' + e.message); }
+    catch (e) { stopLog('stdin q ERROR: ' + e.message); }
     setTimeout(() => { try { ff.kill('SIGINT');  stopLog('ffmpeg <- SIGINT');  } catch (e) {} }, 1000);
     setTimeout(() => { try { ff.kill('SIGTERM'); stopLog('ffmpeg <- SIGTERM'); } catch (e) {} }, 10000);
   };
   process.on('SIGINT',  () => stopAll('SIGINT'));
   process.on('SIGTERM', () => stopAll('SIGTERM'));
-  const hardStop = setTimeout(() => stopAll('лимит ' + SECS + 's'), SECS * 1000);
+  const hardStop = setTimeout(() => stopAll('time limit ' + SECS + 's'), SECS * 1000);
 await new Promise(r => ff.on('exit', c => { clearTimeout(hardStop); console.log(`[REC] ffmpeg exit=${c}`); r(); }));
   try {
     const sz = fs.statSync(outFile).size;
-    console.log(`[REC] Файл: ${outFile} (${Math.round(sz/1024)} KB)`);
+    console.log(`[REC] file: ${outFile} (${Math.round(sz/1024)} KB)`);
     fs.writeFileSync(`${OUT}/last-recording.txt`, outFile);
-  } catch(e) { console.log('[REC] ФАЙЛ НЕ СОЗДАН: ' + e.message); }
+  } catch(e) { console.log('[REC] FILE NOT CREATED: ' + e.message); }
 }
 
 console.log('\n════════════════════════════════════════════════');
-console.log('DONE (remote: ' + ((finalSnap && finalSnap.remote) ? 'да' : 'нет') + ')');
+console.log('DONE (remote: ' + ((finalSnap && finalSnap.remote) ? 'yes' : 'no') + ')');
 if (finalSnap) console.log('ICE: ' + (finalSnap.iceStates||[]).join(','));
 console.log('════════════════════════════════════════════════\n');
 fs.writeFileSync(`${OUT}/p56-result.json`, JSON.stringify({gotRemote, snap: finalSnap, wsLogs: logs.filter(l => /WS_|ICE|PC_|INJECT|AUTH|error|fail|join|sync/i.test(l)).slice(0, 80)}, null, 2));

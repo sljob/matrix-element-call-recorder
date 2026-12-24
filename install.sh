@@ -1,9 +1,31 @@
 #!/bin/bash
 # Auditable GitHub source installer. No encoded application payloads.
+#
+# Modes:
+#   --check           validation only: plan, blockers. Changes nothing.
+#   --install         installation or update.
+#   --verify          acceptance: every point of the record button chain.
+#   --doctor          read-only diagnostics.
+#   --uninstall       remove containers and the module; recordings and bot
+#                     profiles are kept.
+#   --save-images     save all images into .tar archives for another server.
+#   --sanitize        de-personalized copy of the package for publishing.
+#   --import-secrets  recover bot passwords from an old installation into
+#                     0600 files.
+#   --version         print the installer version.
+#
+# --check and --install download the pinned sources (SOURCE_COMMIT +
+# installer/sources.json SHA-256 manifest) from GitHub. Maintenance modes run
+# locally against this checkout without any network fetch.
 set -euo pipefail
 umask 077
 command -v python3 >/dev/null || { echo 'python3 is required'; exit 1; }
-exec python3 - "$@" <<'BOOTSTRAP_PY'
+
+MODE="${1:-}"
+case "$MODE" in
+  --check|--install)
+    if [ $# -lt 2 ]; then echo "Usage: bash install.sh $MODE /root/answers.conf"; exit 1; fi
+    exec python3 - "$@" <<'BOOTSTRAP_PY'
 import hashlib
 import json
 import os
@@ -56,7 +78,7 @@ try:
     if manifest.get('schema') != 1 or not isinstance(manifest.get('files'), dict):
         raise RuntimeError('Invalid source manifest')
     entries = manifest['files']
-    if not 1 <= len(entries) <= 100 or 'installer/install.py' not in entries:
+    if not 1 <= len(entries) <= 200 or 'installer/install.py' not in entries:
         raise RuntimeError('Incomplete source manifest')
     with tempfile.TemporaryDirectory(prefix='matrix-recorder-source.') as temp:
         root = Path(temp)
@@ -73,20 +95,32 @@ try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
             print('Verified:', path, flush=True)
-        # Validate optional addon selection BEFORE the main engine changes anything.
+        # Validate the optional addon selection BEFORE the main engine changes anything.
         bridge = root / 'addons/staff-directory/answers_bridge.py'
-        check = subprocess.run([sys.executable, str(bridge), '--check', str(answers)])
-        if check.returncode:
-            raise SystemExit(check.returncode)
+        if bridge.is_file():
+            check = subprocess.run([sys.executable, str(bridge), '--check', str(answers)])
+            if check.returncode:
+                raise SystemExit(check.returncode)
         result = subprocess.run([sys.executable, str(root / 'installer/install.py'), mode, str(answers)])
         if result.returncode:
             raise SystemExit(result.returncode)
         if mode == '--install':
-            addon = subprocess.run([sys.executable, str(bridge), '--install', str(answers)])
-            if addon.returncode:
+            addon = subprocess.run([sys.executable, str(bridge), '--install', str(answers)]) if bridge.is_file() else None
+            if addon is not None and addon.returncode:
                 print('Main stack completed; optional staff addon failed. Do NOT rerun the main installer on production.', flush=True)
-            raise SystemExit(addon.returncode)
+                raise SystemExit(addon.returncode)
         raise SystemExit(0)
 except (OSError, ValueError, RuntimeError) as error:
     raise SystemExit('Source installation stopped: ' + str(error))
 BOOTSTRAP_PY
+    ;;
+  --verify|--doctor|--uninstall|--save-images|--sanitize|--import-secrets|--version)
+    HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+    exec python3 "$HERE/installer/install.py" "$@"
+    ;;
+  *)
+    echo "Unknown or missing mode: ${MODE:-<none>}" >&2
+    echo "Modes: --check --install --verify --doctor --uninstall --save-images --sanitize --import-secrets --version" >&2
+    exit 1
+    ;;
+esac

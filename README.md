@@ -19,7 +19,7 @@ An independent implementation for recording **audio and video** from E2EE Elemen
 - **Publication and playback.** Once capture and processing finish, the file is automatically published to a recordings archive associated with its room. The **Recordings** link beside the recording button opens `/recordings/` in a new browser tab. If sign-in is required, use the **same Matrix account** as Element; the archive has no separate account. This does not promise automatic single sign-on without re-entering credentials.
 - **Access control.** Room administrators can view and download recordings **only from their authorized rooms**, where they remain members and meet the required Power Level. Synapse server administrators can access all recordings. Authorization is enforced both for the index and file requests: possession of a URL does not itself grant access. Current permissions, not merely the identity of the recording initiator, determine access.
 - **Concurrent rooms.** A pool of independent recorder workers supports recording different rooms in parallel; configure the pool with `RECORDING_WORKERS` (example: 4). The author tested the deployed stack, but throughput depends on CPU, memory, and participant count.
-- **Display-name search.** A default Synapse installation may limit discovery of other users. This installer's generated Synapse configuration explicitly enables `user_directory` with `search_all_users: true` and `prefer_local_users: true`. This increases account discoverability; review the organization's privacy policy before deployment.
+- **Display-name search.** By default the generated Synapse configuration keeps the user directory private (`USER_DIRECTORY_SEARCH_ALL_USERS=false`): users are discovered by Matrix IDs, not by display name. Setting `USER_DIRECTORY_SEARCH_ALL_USERS=true` enables directory-wide display-name search, which increases account discoverability; review the organization's privacy policy before enabling it.
 
 <img width="689" height="560" alt="image" src="https://github.com/user-attachments/assets/4fa86e30-c13f-4dca-9cac-d862c7ddd1ab" />
 
@@ -72,23 +72,76 @@ bash ./install.sh --install /root/answers.conf 2>&1 | tee /root/install.log
 
 Synapse, PostgreSQL, Element Web/Call, LiveKit, JWT service, Traefik, recording controller, worker pool, protected recordings portal and publisher. The supplied generation logic and fixes are preserved. `RECORDING_WORKERS` accepts 2 or 4. Image pins remain in the installation engine; do not substitute old incompatible image tags.
 
-The recording UI and gallery follow `INSTALL_LANGUAGE`. Element's own UI language remains a client setting. Employee search by display name is enabled; AD import and a complete employee roster are not included. Language and source commit are part of the installation fingerprint: changing answers and rerunning is not a supported migration.
+The recording UI and gallery follow `INSTALL_LANGUAGE`. Element's own UI language remains a client setting. Display-name search across the whole directory is disabled by default (`USER_DIRECTORY_SEARCH_ALL_USERS=false`); enable it explicitly if your organization accepts the discoverability trade-off. Language and the hard keys of the answers file are part of the installation fingerprint: changing hard keys and rerunning is not a supported migration (new default keys are exempt; see Security & Privacy Model).
 
 Clients must reach the advertised media IP and ports (UDP 7882, TCP 7881; TURN UDP 3479/TLS TCP 5350 and configured relay UDP 30000–30020). Allow the required return traffic and verify routing. HTTPS success does not prove ICE/media connectivity. Trust your CA on client PCs, configure DNS and verify time synchronization separately. Private LAN IP preflight is retained; public NAT requires a separately reviewed configuration.
 
+## Client-independent core and Element Module UI
+
+The recording stack is **client-independent**: the controller, worker pool, publisher and recordings portal are ordinary Matrix services. Any Matrix client that can obtain a one-time OpenID token can drive them; nothing in the core depends on Element Web internals.
+
+The Record/Stop button itself is a small **Element Web module** (`element-module/`) loaded through the **official Module API**: it is staged under `/modules/recorder/`, referenced by the `modules` entry of Element's `config.json`, and rendered through `api.extras.addRoomHeaderButtonCallback()` inside Element's own React tree. **Element Web HTML is never patched.** Consequences:
+
+- The module is ESM with no bundler and no own React copy; it uses the host React (`window.React`) and Compound design tokens.
+- The button only ever talks to same-origin relative paths (`/recording/api/*`, `/recordings/`), so it works behind any reverse proxy or domain.
+- Element Web upgrades remain routine: no re-injection step exists, and the module survives container recreation because its files are bind-mounted read-only from the host.
+
+## Security & Privacy Model
+
+- **One-time OpenID authentication.** `/recording/api/*` and `/recordings/*` accept a **one-time Matrix OpenID token** (`X-Recorder-Openid`) verified against `/_matrix/federation/v1/openid/userinfo`. The user's `access_token` is never read, stored or forwarded by the recording stack; the browser only presents it to the homeserver itself to obtain the OpenID proof.
+- **Signed portal cookie.** After verification the portal issues an `HttpOnly`, `SameSite=Lax` session cookie scoped to `/recordings`; a copied URL is not a capability and every file request is re-authorized against current room membership and power level.
+- **No passwords in compose or env.** Service bot credentials live in `0600` files (`<INSTALL_DIR>/config/secrets/bot-N.password`) mounted read-only at `/run/secrets`; `--import-secrets` migrates passwords from an older installation into those files. Nothing secret is passed in argv.
+- **Least-privilege bots.** Only the bot bound to the selected worker joins a recorded room, so a single bot never accumulates E2EE keys of all recorded rooms. Room permission checks run with that bot's service token; a browser-reported power level is never trusted on its own.
+- **Atomic worker reservation.** Worker selection is reserved transactionally (`_reserved`, `ACTIVE_STATES`, `RESERVE_TTL`, `RESERVE_GRACE`) so parallel recordings cannot double-book a worker.
+- **Privacy toggle.** `USER_DIRECTORY_SEARCH_ALL_USERS` defaults to `false`.
+- **Soft migration.** `.installer-config-sha256` fingerprints only the hard keys; introducing new default keys (`SOFT_MIGRATION_KEYS` in `installer/install.py`) never invalidates an existing installation.
+- **Pinned, hash-verified sources.** `--check`/`--install` download every file from one immutable commit and verify it against `installer/sources.json` before executing anything.
+
 ## Source layout
 
-- `install.sh`: small download/verification launcher.
-- `installer/install.py`: readable installation engine, configuration generation and existing patches.
-- `src/`: final recorder, controller, pool and portal source overrides.
-- `config/record-button.js`: recording button source.
-- `locales/en.json`: English translations; Russian source strings are retained.
-- `installer/templates/`: original source templates, publisher, package.json/lock and metadata snippet used by existing patch steps.
-- `installer/compat/`: intermediate compatibility sources from the previous installer. Final `src/` overrides are applied afterwards.
+- `install.sh`: launcher. `--check`/`--install` download and SHA-256-verify the pinned sources; maintenance modes run locally.
+- `installer/install.py`: readable installation engine (9 modes, config generation, compose, secrets).
+- `installer/answers.py`, `accounts.py`, `import_secrets.py`, `sanitize.py`, `shell.py`: answers parsing/schema, bot account verification, password recovery, publication scrubbing, shared CLI helpers.
+- `element-module/`: the Element Web module (official Module API) with its locale files.
+- `src/`: final recorder worker, pool router, controller, recordings portal and publisher sources.
+- `locales/ru.json`, `locales/en.json`: portal translations (English strings are canonical in code; Russian lives only in locale files).
 - `installer/sources.json`: required file hashes.
-- `tools/update-source-manifest.py`: updates hashes after reviewed source edits.
+- `tools/update-source-manifest.py`: syncs the manifest after reviewed source edits.
+- `tests/`: offline unit tests (answers schema, accounts, parallel reservation, OpenID/portal security, recordings page, version consistency).
 
-No application source is decoded from Base64. Remaining inline text in install.py consists of readable configuration/build templates, tests and patches. The templates/compat stages intentionally preserve the earlier installer's generation order; they are not downloaded binaries.
+No application source is encoded, patched into HTML or decoded from Base64 at install time.
+
+## CLI reference
+
+`bash install.sh <mode> [answers] [...]` — modes:
+
+| Mode | What it does | Changes the system? |
+| --- | --- | --- |
+| `--check` | Validation only: answers, TLS, ports, plan, blockers. Downloads/verifies the pinned sources first. | No (may create the generated-credentials sidecar) |
+| `--install` | Full installation or update of the stack and the Element module. | Yes |
+| `--verify` | Acceptance: HTTPS chain, module delivery, controller/portal availability. | No |
+| `--doctor` | Read-only diagnostics of the answers and deployment state. | No |
+| `--uninstall` | Removes containers and the systemd unit; keeps recordings, database and bot profiles. | Yes |
+| `--save-images` | Saves all images into `.tar` archives for an air-gapped server. | Writes archives only |
+| `--sanitize` | De-personalized copy of the package for publishing (requires `--out`). | No (writes to the target directory) |
+| `--import-secrets` | Recovers bot passwords from an old installation into `0600` files. | Writes secret files |
+| `--version` | Prints the installer version. | No |
+
+`--check` and `--install` always fetch the pinned sources (`SOURCE_COMMIT` + `installer/sources.json`) from GitHub. Maintenance modes (`--verify`, `--doctor`, `--uninstall`, `--save-images`, `--sanitize`, `--import-secrets`, `--version`) run locally against the checkout and perform no network fetch.
+
+Examples:
+
+```bash
+bash install.sh --version
+bash install.sh --check   /root/answers.conf
+bash install.sh --install /root/answers.conf
+bash install.sh --verify  /root/answers.conf
+bash install.sh --doctor  /root/answers.conf
+bash install.sh --uninstall /root/answers.conf
+bash install.sh --save-images /root/answers.conf /root/images
+bash install.sh --sanitize --out /tmp/public-copy
+bash install.sh --import-secrets /root/answers.conf
+```
 
 ## Publishing this release (repository maintainer)
 
@@ -103,7 +156,7 @@ git rev-parse HEAD
 
 Users paste the resulting SHA into their private answers.conf. Do not insert a commit's own SHA into the same commit: answers.example intentionally contains a placeholder. Publish sources and manifest together. Until this release is pushed, the current old repository commit will not work with the new launcher because required files are absent.
 
-`config/index.html` from the old repository is not consumed by this installer: Element HTML is extracted from the pinned image and the recording button is injected during installation. Do not publish private production files as replacements.
+`config/index.html` and `config/record-button.js` from the old repository are not consumed by this installer: the recording button is an Element Web module loaded through the official Module API; Element HTML is never patched. Do not publish private production files as replacements.
 
 ## Verification limits
 

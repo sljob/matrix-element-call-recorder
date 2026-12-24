@@ -30,7 +30,36 @@
     badge.style.color = error ? "#b00020" : "#245c24";
   }
 
-  async function api(action, id) {
+  async function recorderProof(t) {
+    // Одноразовый Matrix OpenID-токен: сервер записи не должен видеть
+    // личный access_token пользователя (backport 0.2.0-rc1).
+    const who = await fetch("/_matrix/client/v3/account/whoami",
+      { headers: { Authorization: "Bearer " + t } });
+    if (!who.ok) throw new Error("Нет авторизации в Element");
+    const uid = (await who.json()).user_id;
+    const oid = await fetch(
+      "/_matrix/client/v3/user/" + encodeURIComponent(uid) + "/openid/request_token",
+      { method: "POST",
+        headers: { Authorization: "Bearer " + t, "Content-Type": "application/json" },
+        body: "{}" });
+    if (!oid.ok) throw new Error("Не удалось получить одноразовый токен");
+    return (await oid.json()).access_token;
+  }
+
+  async function inviteBot(t, id, bot) {
+    const r = await fetch("/_matrix/client/v3/rooms/" + encodeURIComponent(id) + "/invite",
+      { method: "POST",
+        headers: { Authorization: "Bearer " + t, "Content-Type": "application/json" },
+        body: JSON.stringify({ user_id: bot }) });
+    if (!r.ok) {
+      let j = null;
+      try { j = await r.json(); } catch (_) {}
+      if (!(j && j.errcode === "M_USER_IN_USE"))
+        throw new Error("Не удалось пригласить рекордера в комнату");
+    }
+  }
+
+  async function api(action, id, retry) {
     const t = token();
     if (!t) throw new Error("Нет авторизации в Element");
     const abort = new AbortController();
@@ -39,20 +68,28 @@
     );
     let url = API + action;
     const options = {
-      headers: {Authorization: "Bearer " + t},
-      cache: "no-store", signal: abort.signal
+      cache: "no-store", signal: abort.signal, headers: {}
     };
     if (action === "status") {
       url += "?room=" + encodeURIComponent(id);
     } else {
       options.method = "POST";
       options.headers["Content-Type"] = "application/json";
-      options.body = JSON.stringify({room: id});
+      options.headers["X-Recorder-Openid"] = await recorderProof(t);
+      options.body = JSON.stringify({ room: id });
     }
     try {
       const response = await fetch(url, options);
       // RECORD_API_403_BEFORE_JSON_V1
       if (response.status === 403) {
+        let data = null;
+        try { data = await response.clone().json(); } catch (_) {}
+        const bot = data && data.invite;
+        if (action === "start" && !retry &&
+            typeof bot === "string" && bot.startsWith("@")) {
+          await inviteBot(t, id, bot);
+          return await api(action, id, true);
+        }
         throw new Error("Недостаточно прав для управления записью");
       }
       const text = await response.text();

@@ -1,0 +1,19 @@
+{
+  "record": "Record",
+  "stop": "Stop",
+  "recordings": "Recordings",
+  "ready": "Ready",
+  "checking": "Checking…",
+  "active": "Recording",
+  "starting": "Starting…",
+  "stopping": "Stopping…",
+  "finishing": "Finishing…",
+  "verifying": "Verifying result…",
+  "noToken": "Session is invalid. Sign in to Element again",
+  "needPower": "Not enough power to control recording",
+  "unreachable": "Recording service unreachable",
+  "timeout": "Timed out; state not confirmed",
+  "badResponse": "Malformed response from the recording service",
+  "failed": "Recording error",
+  "openRecordings": "Open the list of recordings"
+}
