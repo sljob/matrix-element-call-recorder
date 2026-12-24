@@ -225,9 +225,22 @@ class Answers(dict):
 
     # --- checks that are visible before docker is even touched ------------
     def check(self):
+        """Strict key validation against SCHEMA.
+
+        Unknown keys were silently accepted, which let a typo like
+        ADMIN_USERZ or a key that only answers.example knows produce an
+        installation that silently ignored it. Now this is a hard error that
+        lists the offending keys and points at the allowed key set.
+        Optional addon keys (for example STAFF_DIRECTORY_ENABLED) are part of
+        SCHEMA and keep working.
+        """
         unknown = [k for k in self if k not in SCHEMA]
         if unknown:
-            self.notes.append("keys outside the schema (accepted as-is): %s" % ", ".join(sorted(unknown)))
+            raise AnswersError(
+                "Unknown answers keys (typo or from another release?): %s\n"
+                "  Every key must be one of the documented ones in answers.example.\n"
+                "  Allowed keys: %s"
+                % (", ".join(sorted(unknown)), ", ".join(sorted(SCHEMA))))
 
     # --- secrets ----------------------------------------------------------
     def passwords(self):

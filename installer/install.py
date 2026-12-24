@@ -133,9 +133,24 @@ def load_answers(path):
     a = answers_mod.Answers.load(path)
     for key, value in answers_mod.DEFAULTS.items():
         a.setdefault(key, value)
+    # Pinned official images: the old installer applied these via
+    # cfg.setdefault before building compose. Without them every service
+    # would end up with an empty "image" key and
+    # `docker compose config` would fail with
+    # 'service "admin" has neither an image nor a build context specified'.
+    for key, value in OFFICIAL_IMAGE_DEFAULTS.items():
+        a.setdefault(key, value)
     for note in a.notes:
         print("NOTE:", note, flush=True)
     return a
+
+
+def validate_images(a):
+    """Every deployable service needs a non-empty image reference."""
+    for key in OFFICIAL_IMAGE_DEFAULTS:
+        if not a.raw(key):
+            fail(key + " is empty: it would produce a compose service without an image."
+                 " Restore the pinned default or set a digest-pinned image in answers.conf.")
 
 
 def fingerprint(cfg):
@@ -324,6 +339,7 @@ def validate_common(a, answers_path, check_ports=True):
         fail("openssl is required: apt-get update && apt-get install -y openssl")
 
     certs = resolve_cert_paths(a, answers_path)
+    validate_images(a)
     if check_ports and not root.joinpath(".installer-release").is_file():
         for port in all_tcp:
             with socket.socket() as s:
@@ -1112,42 +1128,54 @@ def main(argv):
 
     if mode == "--version":
         print("matrix-element-call-recorder installer", VERSION)
-        return 0
+        raise SystemExit(0)
 
     if mode == "--sanitize":
         if "--out" not in argv:
             fail("--sanitize requires --out <directory>")
         out = argv[argv.index("--out") + 1]
-        return sanitize_mod.run(str(SOURCE_ROOT), out)
+        raise SystemExit(sanitize_mod.run(str(SOURCE_ROOT), out))
 
     # Every other mode needs an answers file.
     if len(argv) < 3:
         fail("Mode %s requires an answers file path" % mode)
     answers_path = Path(argv[2]).resolve()
-    a = load_answers(answers_path)
+    try:
+        a = load_answers(answers_path)
+    except answers_mod.AnswersError as exc:
+        # Same contract as the __main__ block: an invalid answers file is a
+        # SystemExit with the message, not a raw exception traceback.
+        fail(exc)
 
     if mode == "--import-secrets":
         root = Path(a.raw("INSTALL_DIR")).resolve()
         users = a.users(a.raw("DOMAIN")) or ["@" + a.raw("RECORDER_USER") + ":" + a.raw("DOMAIN")]
         locals_ = [u.lstrip("@").split(":")[0] for u in users]
         found, _written, _paths = secrets_mod.run(a, root, locals_)
-        return 0 if found else 1
+        raise SystemExit(0 if found else 1)
 
     if mode == "--doctor":
         doctor(answers_path)
-        return 0
+        raise SystemExit(0)
 
     root, certs, domain, worker_count, ports, url = validate_common(a, answers_path)
 
     if mode == "--check":
+        # TLS must be validated here too (in a read-only temp directory):
+        # --check is the place to catch a self-signed certificate, a wrong
+        # hostname or a mismatched private key BEFORE anything is deployed.
+        normalize_tls(certs, domain)
         print("CHECK OK: configuration, certificates and basic conditions verified.")
         print("Image availability and E2EE recording itself are not confirmed by this check.")
-        return 0
+        raise SystemExit(0)
 
     if mode == "--install":
         prepared_tls = normalize_tls(certs, domain)
         existing_install = (root / ".installer-config-sha256").is_file()
-        if not existing_install and root.exists() and any(root.iterdir()):
+        # The answers file itself is allowed to live inside INSTALL_DIR;
+        # anything else in a marker-less directory means it is foreign.
+        if not existing_install and root.exists() and \
+                any(p != answers_path for p in root.iterdir()):
             fail("INSTALL_DIR already exists and does not belong to this installer.")
         check_install_marker(root, a, creating=True)
         compose_file = deploy(root, a, domain, worker_count, ports, certs, prepared_tls)
@@ -1159,20 +1187,20 @@ def main(argv):
         print("Recordings:" + url + "/recordings/")
         print("Logs: docker compose -f " + str(compose_file) + " logs --tail=100")
         print("E2EE RECORDING IS NOT YET VERIFIED: perform a real conference recording test.")
-        return 0
+        raise SystemExit(0)
 
     if mode == "--verify":
         verify(root, a, domain, ports)
-        return 0
+        raise SystemExit(0)
 
     if mode == "--uninstall":
         uninstall(root, root / "compose.json")
-        return 0
+        raise SystemExit(0)
 
     if mode == "--save-images":
         target = Path(argv[3]).resolve() if len(argv) > 3 else Path.cwd() / "images"
         save_images(root, target)
-        return 0
+        raise SystemExit(0)
 
     fail("Unhandled mode: " + mode)
 

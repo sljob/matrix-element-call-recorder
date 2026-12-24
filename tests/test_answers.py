@@ -88,3 +88,36 @@ def test_redacted_hides_secrets():
     red = a.redacted()
     assert red["ADMIN_PASSWORD"] == "***"
     assert red["DOMAIN"] == "x.org"
+
+
+# --- strict schema validation (live --install finding) ----------------------
+
+def test_unknown_key_is_a_hard_error_listing_allowed_keys():
+    a = answers_mod.Answers({"ADMIN_USERZ": "admin"})
+    with pytest.raises(answers_mod.AnswersError) as err:
+        a.check()
+    message = str(err.value)
+    assert "ADMIN_USERZ" in message
+    assert "ADMIN_USER" in message       # allowed keys are listed
+    assert "answers.example" in message
+
+
+def test_optional_addon_key_stays_allowed():
+    answers_mod.Answers({"STAFF_DIRECTORY_ENABLED": "false"}).check()
+
+
+def test_every_schema_default_is_in_the_schema():
+    for key in answers_mod.DEFAULTS:
+        assert key in answers_mod.SCHEMA, key
+
+
+def test_answers_example_itself_passes_strict_validation(tmp_path, monkeypatch):
+    """Documentation drift guard: keys shown in answers.example must be known."""
+    import os
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(root)
+    a = answers_mod.Answers.load(root / "answers.example")
+    a.check()  # must not raise
+    unknown = [k for k in a if k not in answers_mod.SCHEMA]
+    assert unknown == []
