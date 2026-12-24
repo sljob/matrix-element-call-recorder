@@ -141,6 +141,18 @@ def copy_source(rel, root):
     src = Path(SOURCE_ROOT) / rel
     dst = Path(root) / rel
     dst.parent.mkdir(parents=True, exist_ok=True)
+    # Special handling for install.sh: if not present in SOURCE_ROOT,
+    # fall back to INSTALLER_WRAPPER_PATH env var, or skip gracefully.
+    if not src.exists():
+        if rel == "install.sh":
+            wrapper = os.environ.get("INSTALLER_WRAPPER_PATH")
+            if wrapper:
+                src = Path(wrapper)
+            else:
+                print("SKIP: install.sh not found in SOURCE_ROOT, and INSTALLER_WRAPPER_PATH not set", flush=True)
+                return dst
+        else:
+            raise SystemExit("Runtime file missing: " + rel)
     if src.is_dir():
         if dst.is_dir():
             shutil.rmtree(dst)

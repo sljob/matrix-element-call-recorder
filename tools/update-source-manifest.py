@@ -14,6 +14,7 @@ path = root / 'installer/sources.json'
 RUNTIME_FILES = [
     # installer engine
     'VERSION',
+    'install.sh',
     'installer/install.py',
     'installer/answers.py',
     'installer/accounts.py',
