@@ -15,6 +15,7 @@ RUNTIME_FILES = [
     # installer engine
     'VERSION',
     'install.sh',
+    'answers.example',
     'installer/install.py',
     'installer/answers.py',
     'installer/accounts.py',

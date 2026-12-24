@@ -98,6 +98,11 @@ OFFICIAL_IMAGE_DEFAULTS = {
 MODULE_KEY = "io.github.matrix-element-call-recorder"
 MODULES_REL = "modules/recorder/index.js"
 
+# Doc/example files that deploy() copies into <INSTALL_DIR> when present but
+# whose absence must not abort --install (older SOURCE_ROOT layouts and older
+# network-bootstrap manifests do not carry them).
+OPTIONAL_SOURCE_FILES = ("answers.example",)
+
 
 def fail(message):
     raise SystemExit("ERROR: " + str(message))
@@ -141,8 +146,9 @@ def copy_source(rel, root):
     src = Path(SOURCE_ROOT) / rel
     dst = Path(root) / rel
     dst.parent.mkdir(parents=True, exist_ok=True)
-    # Special handling for install.sh: if not present in SOURCE_ROOT,
-    # fall back to INSTALLER_WRAPPER_PATH env var, or skip gracefully.
+    # Optional files that may be absent from SOURCE_ROOT (e.g. a network
+    # bootstrap manifest that predates them): copy them when present, fall
+    # back to the installer wrapper for install.sh, and never crash --install.
     if not src.exists():
         if rel == "install.sh":
             wrapper = os.environ.get("INSTALLER_WRAPPER_PATH")
@@ -151,6 +157,9 @@ def copy_source(rel, root):
             else:
                 print("SKIP: install.sh not found in SOURCE_ROOT, and INSTALLER_WRAPPER_PATH not set", flush=True)
                 return dst
+        elif rel in OPTIONAL_SOURCE_FILES:
+            print("SKIP: optional file not present in SOURCE_ROOT: " + str(rel), flush=True)
+            return dst
         else:
             raise SystemExit("Runtime file missing: " + rel)
     if src.is_dir():
