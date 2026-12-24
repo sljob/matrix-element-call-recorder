@@ -1186,12 +1186,16 @@ def deploy(root, a, domain, worker_count, ports, certs, prepared_tls):
     # Copy local maintenance files into the install tree so they survive
     # updates: --verify/--doctor/--uninstall/--save-images/--import-secrets
     # then work from <INSTALL_DIR> alone, with no network fetch and no repo
-    # checkout. Whole directories (installer/, locales/, tools/) are copied
+    # checkout. Whole directories (installer/, locales/) are copied
     # recursively; copy_source() accepts the str root used on Windows hosts.
+    # tools/ is deliberately NOT copied: it is not part of
+    # installer/sources.json, so the SOURCE_ROOT of a network bootstrap has no
+    # tools/ directory and copying it crashed the live Ubuntu --install with
+    # 'Runtime file missing: tools'. copy_source() now also skips gracefully
+    # when a source path is absent.
     copy_source("install.sh", root)
     copy_source("installer", root)
     copy_source("locales", root)
-    copy_source("tools", root)
     copy_source("VERSION", root)
     copy_source("answers.example", root)
 

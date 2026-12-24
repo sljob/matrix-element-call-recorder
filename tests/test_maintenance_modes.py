@@ -1,6 +1,6 @@
 """Fix 6 (+ fix 1 regression): local maintenance after a standalone bootstrap.
 
---install copies install.sh, installer/, locales/, tools/, VERSION and
+--install copies install.sh, installer/, locales/, VERSION and
 answers.example into <INSTALL_DIR>/ so the maintenance modes
 (--verify/--doctor/--uninstall/--save-images/--import-secrets) work without
 the repository; install.sh discovers <INSTALL_DIR>/installer/install.py when
@@ -93,8 +93,7 @@ def test_deploy_copies_the_maintenance_fileset(
     for rel in ("install.sh", "VERSION", "answers.example",
                 "installer/install.py", "installer/answers.py",
                 "installer/sources.json",
-                "locales/ru.json", "locales/en.json",
-                "tools/update-source-manifest.py", "tools/validate-sources.py"):
+                "locales/ru.json", "locales/en.json"):
         assert (root / rel).is_file(), "maintenance copy missing: " + rel
 
 
