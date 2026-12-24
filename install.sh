@@ -116,7 +116,28 @@ BOOTSTRAP_PY
     ;;
   --verify|--doctor|--uninstall|--save-images|--sanitize|--import-secrets|--version)
     HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-    exec python3 "$HERE/installer/install.py" "$@"
+    ENGINE="$HERE/installer/install.py"
+    if [ ! -f "$ENGINE" ]; then
+      # Standalone bootstrap: deploy() copies install.sh, installer/, locales/,
+      # tools/, VERSION and answers.example into <INSTALL_DIR>/, so the engine
+      # normally sits right next to this script. When it does not, discover
+      # the installation via the answers file (INSTALL_DIR=...) or fall back
+      # to the documented default location.
+      INSTALL_DIR=""
+      if [ -n "${2:-}" ] && [ -f "${2:-}" ]; then
+        INSTALL_DIR="$(sed -n 's/^INSTALL_DIR=//p' "${2:-}" | tail -n 1 | tr -d "\"'\r")"
+      fi
+      if [ -n "$INSTALL_DIR" ] && [ -f "$INSTALL_DIR/installer/install.py" ]; then
+        ENGINE="$INSTALL_DIR/installer/install.py"
+      elif [ -f "/opt/element-stack/installer/install.py" ]; then
+        ENGINE="/opt/element-stack/installer/install.py"
+      fi
+    fi
+    if [ ! -f "$ENGINE" ]; then
+      echo "installer/install.py not found next to install.sh ($HERE), in INSTALL_DIR from the answers file, or at /opt/element-stack/installer/install.py" >&2
+      exit 1
+    fi
+    exec python3 "$ENGINE" "$@"
     ;;
   *)
     echo "Unknown or missing mode: ${MODE:-<none>}" >&2

@@ -54,6 +54,32 @@ const STRINGS_EN = {
 };
 
 let LOCALE = {};
+// Module-level singleton flag: load() registers the room-header callback
+// exactly once, even when Element Web instantiates this module twice (a
+// duplicate "modules" entry in config.json did exactly that and rendered two
+// identical toolbars polling /api/record/status twice).
+let _INSTANCE_CREATED = false;
+// Unique DOM container id of the single wrapper this module keeps alive.
+const WRAP_DOM_ID = "rp-recorder-wrap";
+
+// "Deduplicate active DOM nodes": at most one .rp-wrap toolbar may exist per
+// room header. `keep` is the freshly mounted wrapper (React owns it); every
+// other same-room .rp-wrap node — the leftover of a double module init or of
+// the legacy DOM-injection integration — is removed. Wrappers of other rooms
+// belong to their own React tree and are left alone. Re-entering a room must
+// always render again; deduplication replaces any room-history guard. Never
+// throw here: rendering matters more than cleanup.
+function dedupeWrappers(roomId, keep) {
+  try {
+    document.querySelectorAll(".rp-wrap").forEach((node) => {
+      if (node === keep) return;
+      const room = node.getAttribute ? node.getAttribute("data-room") : null;
+      if (roomId && room && room !== roomId) return;
+      node.remove();
+    });
+  } catch (_) { /* DOM cleanup is best-effort */ }
+}
+
 async function loadLocale(lang) {
   if (!lang || lang === "en") return;
   try {
@@ -398,6 +424,16 @@ function RecorderControls(props) {
   const h = React.createElement;
   const { store, cfg, api } = props;
   const snap = useStoreSnapshot(React, store);
+  const wrapRef = typeof React.useRef === "function" ? React.useRef(null) : null;
+
+  // Post-mount deduplication ("deduplicate active DOM nodes"): exactly one
+  // .rp-wrap may stay alive per room. Re-entering a room always renders; the
+  // stale duplicates are dropped after commit, keeping only our own wrapper.
+  if (wrapRef && typeof React.useEffect === "function") {
+    React.useEffect(() => {
+      dedupeWrappers(store.roomId, wrapRef.current);
+    }, [store.roomId]);
+  }
 
   const lang = pickLanguage(cfg, api);
   const t = (k) => tr(k);
@@ -491,9 +527,11 @@ function RecorderControls(props) {
   }, badgeText));
 
   return h("div", {
+    id: WRAP_DOM_ID,            // unique DOM container id of this module
     className: "rp-wrap",
     "data-plugin": MODULE_NAME,
     "data-room": store.roomId,
+    ref: wrapRef,
     onClick: (ev) => ev.stopPropagation(),
   }, children);
 }
@@ -533,6 +571,10 @@ class RecorderModule {
       if (this.isGuest()) return undefined;
       if (!this.cfg.alwaysVisible && !hasActiveCall(roomId)) return undefined;
       ensureStyles();
+      // Never refuse to render a room we have seen before: switching rooms
+      // and coming back must keep the button. Stale duplicates are cleaned
+      // up after mount by RecorderControls (dedupeWrappers), not by gating
+      // the render on room history.
       return window.React.createElement(RecorderControls, {
         key: MODULE_NAME + ":" + roomId,   // RoomView collects callbacks into an array
         store: this.storeFor(roomId),
@@ -547,6 +589,13 @@ class RecorderModule {
 
   async load() {
     try {
+      if (_INSTANCE_CREATED) {
+        // A duplicate module instance must not register a second header
+        // callback: that is what duplicated the toolbar and its polling.
+        warn("already initialized; ignoring a duplicate module instance");
+        return;
+      }
+      _INSTANCE_CREATED = true;   // set before the first await on purpose
       this.cfg = readConfig(this.api);
       // Runtime translations (locales/<lang>.json next to this module).
       await loadLocale(pickLanguage(this.cfg, this.api));

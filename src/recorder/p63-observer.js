@@ -12,7 +12,28 @@ const HS = process.env.MATRIX_HS || 'https://host.example.org';
 const SYN = process.env.SYNAPSE_URL || 'http://element-synapse-1:8008';
 const LK_INT = process.env.LK_INTERNAL || '172.21.0.6:7880';
 const REC_USER = process.env.REC_USER || 'recorder';
-const REC_PASS = process.env.REC_PASS || 'PLACEHOLDER';
+// Password handling: the REC_PASS env var wins when present; otherwise the
+// password is read (trimmed) from the 0600 secret file named by REC_PASS_FILE,
+// the env name build_compose() sets on every rec-worker-N service. The legacy
+// RECORDER_PASSWORD_FILE alias is still accepted so pre-existing deployments
+// keep working. With neither present the value is empty; the old
+// dummy password fallback logged the bot out with Matrix HTTP 403.
+function readPassword() {
+  if (process.env.REC_PASS) {
+    return process.env.REC_PASS.trim();
+  }
+  const passwordFile = process.env.REC_PASS_FILE || process.env.RECORDER_PASSWORD_FILE || '';
+  if (passwordFile) {
+    try {
+      return fs.readFileSync(passwordFile, 'utf8').trim();
+    } catch (e) {
+      console.error('cannot read password file ' + passwordFile + ':', e.code);
+      return '';
+    }
+  }
+  return '';
+}
+const REC_PASS = readPassword();
 const REQ_REMOTE = process.env.REQUIRE_REMOTE === '1';
 const MIN_WAIT = parseInt(process.env.MIN_WAIT || '0', 10);
 const WAIT_V = parseInt(process.env.WAIT_VID || '20', 10);

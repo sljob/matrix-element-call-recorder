@@ -1,11 +1,8 @@
 {
   "name": "app",
   "version": "1.0.0",
-  "main": "p63-observer.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node server.js"
-  },
+  "type": "module",
+  "main": "server.js",
   "keywords": [],
   "author": "",
   "license": "ISC",

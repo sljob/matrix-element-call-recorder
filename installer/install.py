@@ -129,12 +129,31 @@ def source_text(path):
 
 
 def copy_source(rel, root):
-    """Copy a file from the repository into the deployment tree."""
-    src = SOURCE_ROOT / rel
-    dst = root / rel
+    """Copy a file — or a whole directory, recursively — from the repository
+    into the deployment tree.
+
+    `rel` and `root` may be str or Path: callers on Windows and in unit tests
+    pass plain strings, and `str / str` would raise TypeError. Copied
+    directories (installer/, locales/, tools/) land with 0755 directories and
+    0644 files regardless of the umask, byte-identical content, and no
+    __pycache__ junk.
+    """
+    src = Path(SOURCE_ROOT) / rel
+    dst = Path(root) / rel
     dst.parent.mkdir(parents=True, exist_ok=True)
+    if src.is_dir():
+        if dst.is_dir():
+            shutil.rmtree(dst)
+        elif dst.exists():
+            dst.unlink()
+        shutil.copytree(src, dst,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        for item in dst.rglob("*"):
+            item.chmod(0o755 if item.is_dir() else 0o644)
+        dst.chmod(0o755)
+        return dst
     shutil.copyfile(src, dst)
-    dst.chmod(0o600 if rel.endswith((".py", ".js", ".json")) else 0o644)
+    dst.chmod(0o600 if str(rel).endswith((".py", ".js", ".json")) else 0o644)
     return dst
 
 # --------------------------------------------------------------------------
@@ -462,6 +481,32 @@ def prepare_secrets(root, a, worker_count, domain):
             generated = True
         write_secret(target, value)
 
+    # Save the generated admin and recorder passwords into 0600 secret files
+    # (they used to be printed nowhere and saved nowhere, so after --install
+    # nobody could log in as admin or as the recorder bot). The answers object
+    # is resolved exactly like POSTGRES_PASSWORD, so register_users()
+    # registers these values and nothing else.
+    admin_file = secrets_dir / "admin.password"
+    provided_admin = a.raw("ADMIN_PASSWORD")
+    stored_admin = admin_file.read_text(encoding="utf-8").strip() \
+        if admin_file.is_file() else ""
+    if stored_admin:
+        if provided_admin and provided_admin != stored_admin:
+            print("NOTE: ADMIN_PASSWORD from answers differs from %s; keeping "
+                  "the file value. Delete the file before a fresh install to "
+                  "switch." % admin_file, flush=True)
+    else:
+        stored_admin = provided_admin or secrets.token_urlsafe(24)
+        write_secret(admin_file, stored_admin)
+    a["ADMIN_PASSWORD"] = stored_admin
+
+    # The recorder bot account (RECORDER_USER) is bot-1 of the pool; expose
+    # its password under a stable name too. bot-1.password always exists
+    # after the loop above.
+    write_secret(secrets_dir / "recorder.password",
+                 (secrets_dir / "bot-1.password").read_text(
+                     encoding="utf-8").strip())
+
     secret_path = root / "config" / "generated-secrets.json"
     if secret_path.exists():
         internal = json.loads(secret_path.read_text())
@@ -557,6 +602,14 @@ def stage_element_module(root, a):
     else:
         os.rename(staging, modules_root)
     os.chmod(modules_root, 0o755)
+
+    # chmod directories and files inside element-modules as required:
+    for root_dir, dirs, files in os.walk(modules_root):
+        for d in dirs:
+            os.chmod(os.path.join(root_dir, d), 0o755)
+        for f in files:
+            os.chmod(os.path.join(root_dir, f), 0o644)
+
     print("OK: Element module staged at", modules_root, flush=True)
 
 # --------------------------------------------------------------------------
@@ -829,7 +882,10 @@ def build_compose(root, a, domain, worker_count, ports, bot_accounts, internal):
             "LK_INTERNAL": "livekit:7880",
             "REC_USER": account["user"],
             # The password travels through a 0600 secret file, never env.
-            "RECORDER_PASSWORD_FILE": "/run/secrets/bot-%d.password" % i,
+            # REC_PASS_FILE is the name p63-observer.js reads first; the
+            # legacy RECORDER_PASSWORD_FILE alias stays supported by
+            # server.js for pre-existing deployments.
+            "REC_PASS_FILE": "/run/secrets/bot-%d.password" % i,
             "REC_DEVICE_ID": "RECPOOL%03d" % i,
             "WORKER_INDEX": str(i),
             "RECORDER_API_TOKEN": internal["recorder_api"],
@@ -1114,6 +1170,19 @@ def deploy(root, a, domain, worker_count, ports, certs, prepared_tls):
 
     stage_sources(root)
     stage_element_module(root, a)
+
+    # Copy local maintenance files into the install tree so they survive
+    # updates: --verify/--doctor/--uninstall/--save-images/--import-secrets
+    # then work from <INSTALL_DIR> alone, with no network fetch and no repo
+    # checkout. Whole directories (installer/, locales/, tools/) are copied
+    # recursively; copy_source() accepts the str root used on Windows hosts.
+    copy_source("install.sh", root)
+    copy_source("installer", root)
+    copy_source("locales", root)
+    copy_source("tools", root)
+    copy_source("VERSION", root)
+    copy_source("answers.example", root)
+
     bot_accounts, internal = prepare_secrets(root, a, worker_count, domain)
     write_configs(root, a, domain, worker_count, certs, prepared_tls)
     write_synapse_config(root, a, domain, internal)
@@ -1215,11 +1284,15 @@ WantedBy=multi-user.target
     run(["systemctl", "daemon-reload"])
     run(["systemctl", "enable", "--now", "element-stack.service"])
 
-    wait_for("Recorder API", lambda: (
-        json.loads(urllib.request.urlopen(urllib.request.Request(
-            "http://127.0.0.1:" + str(ports["rec"]) + "/health",
-            headers={"Authorization": "Bearer " + internal["recorder_api"]}),
-            timeout=5).read().decode()).get("status") == "ok"))
+    # Readiness is probed the way users reach the stack: through the public
+    # HTTPS router (https://<DOMAIN>/recording/api/health), pinned to
+    # 127.0.0.1 with --resolve and verified against the site CA
+    # (prepared_tls['CA_CERT_FILE'], staged at <INSTALL_DIR>/certs/ca.crt).
+    # The old loopback probe had a 5s timeout and reported
+    # 'Readiness timeout: Recorder API' while Traefik was still starting;
+    # the probe window is now 90 seconds.
+    wait_for("Recorder API",
+             lambda: https_ok(root, domain, "/recording/api/health", 15), 90)
     for i in range(1, worker_count + 1):
         run(dc + ["exec", "-T", "rec-worker-%d" % i, "pactl",
                   "--server=unix:/tmp/pulse/native", "list", "sinks", "short"])
@@ -1232,14 +1305,14 @@ WantedBy=multi-user.target
 # --------------------------------------------------------------------------
 # acceptance (--verify), diagnostics, teardown, images
 # --------------------------------------------------------------------------
-def https_ok(root, domain, path):
-    return subprocess.run([
+def https_ok(root, domain, path, timeout=10):
+    cmd = [
         "curl", "--silent", "--show-error", "--fail", "--noproxy", "*",
-        "--connect-timeout", "3", "--max-time", "10",
+        "--connect-timeout", "3", "--max-time", str(timeout),
         "--cacert", str(root / "certs/ca.crt"),
-        "--resolve", domain + ":443:127.0.0.1",
-        "-o", "/dev/null", baseurl(domain) + path],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        "--resolve", f"{domain}:{443}:127.0.0.1",
+        "-o", "/dev/null", baseurl(domain) + path]
+    return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
 def verify(root, a, domain, ports):
@@ -1247,7 +1320,7 @@ def verify(root, a, domain, ports):
     for path in ("/_matrix/client/versions", "/.well-known/matrix/client",
                  "/", "/call/", "/synapse-admin/", "/recordings/",
                  "/recording/api/health"):
-        wait_for("HTTPS " + path, lambda p=path: https_ok(root, domain, p), 180)
+        wait_for("HTTPS " + path, lambda p=path: https_ok(root, domain, p, 90), 90)
 
     # The Element module must actually be served by Element Web.
     module_rel = "element-modules/recorder/index.js"
@@ -1375,6 +1448,8 @@ def main(argv):
         print("Element:   " + url + "/")
         print("Admin:     " + url + "/synapse-admin/")
         print("Recordings:" + url + "/recordings/")
+        print("Admin password file:    " + str(root / "config/secrets/admin.password"))
+        print("Recorder password file: " + str(root / "config/secrets/recorder.password"))
         print("Logs: docker compose -f " + str(compose_file) + " logs --tail=100")
         print("E2EE RECORDING IS NOT YET VERIFIED: perform a real conference recording test.")
         raise SystemExit(0)

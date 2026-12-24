@@ -10,7 +10,9 @@ const REC_USER = process.env.REC_USER || 'recorder';
 // file instead of the environment, so it never shows up in `docker inspect`
 // or in the rendered compose.json. The env fallback exists only for
 // compatibility with pre-existing installations.
-const PASSWORD_FILE = process.env.RECORDER_PASSWORD_FILE || '';
+// REC_PASS_FILE is the env name build_compose() sets on rec-worker-N;
+// RECORDER_PASSWORD_FILE is the legacy alias from earlier deployments.
+const PASSWORD_FILE = process.env.REC_PASS_FILE || process.env.RECORDER_PASSWORD_FILE || '';
 function readPassword() {
   if (PASSWORD_FILE) {
     try { return fs.readFileSync(PASSWORD_FILE, 'utf8').replace(/\r?\n$/, ''); }
