@@ -363,8 +363,11 @@ def write_secret(path, value):
 
 
 def prepare_secrets(root, a, worker_count, domain):
-    """Bot passwords -> config/secrets/bot-N.password (0600) plus service
-    tokens. Returns (bot_accounts, internal_secrets)."""
+    """Secrets -> config/secrets/* (0600): bot passwords, service tokens and
+    the PostgreSQL password. Returns (bot_accounts, internal_secrets).
+    POSTGRES_PASSWORD is resolved here and stored back into the answers
+    object so homeserver.yaml always matches the secret file:
+    answers value -> existing file -> freshly generated."""
     secrets_dir = root / "config" / "secrets"
     secrets_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(secrets_dir, 0o700)
@@ -402,6 +405,29 @@ def prepare_secrets(root, a, worker_count, domain):
     portal = secrets_dir / "portal.secret"
     if not portal.exists():
         write_secret(portal, secrets.token_hex(32))
+
+    # PostgreSQL password: never in compose env. It lives in this 0600 file,
+    # mounted into the postgres container as POSTGRES_PASSWORD_FILE; Synapse
+    # reads the same value from homeserver.yaml (also 0600). An empty
+    # POSTGRES_PASSWORD means "generate" (answers.py schema) - the old code
+    # passed the empty string straight into compose.json and the postgres
+    # entrypoint refused to initialize ("superuser password is not specified").
+    # The file wins over a later changed answers value: the database volume is
+    # already initialized with the file password, so switching would lock
+    # Synapse out. Delete the file to adopt a new password on a fresh volume.
+    pg_file = secrets_dir / "postgres.password"
+    provided = a.raw("POSTGRES_PASSWORD")
+    stored = pg_file.read_text(encoding="utf-8").strip() if pg_file.is_file() else ""
+    if stored:
+        if provided and provided != stored:
+            print("NOTE: POSTGRES_PASSWORD from answers differs from %s; keeping the "
+                  "file value (the database is initialized with it). Delete the file "
+                  "before a fresh install to switch." % pg_file, flush=True)
+    else:
+        stored = provided or secrets.token_urlsafe(24)
+        write_secret(pg_file, stored)
+    a["POSTGRES_PASSWORD"] = stored
+
     if generated:
         print("OK: generated bot passwords were written into %s (mode 0600)" % secrets_dir, flush=True)
     return bot_accounts, internal
@@ -606,11 +632,15 @@ def build_compose(root, a, domain, worker_count, ports, bot_accounts, internal):
 
     s["postgres"] = service(a.raw("POSTGRES_IMAGE"),
         environment={"POSTGRES_USER": a.raw("POSTGRES_USER"),
-                     "POSTGRES_PASSWORD": a.raw("POSTGRES_PASSWORD"),
+                     # The password travels through a 0600 secret file,
+                     # never env: an empty POSTGRES_PASSWORD env made the
+                     # postgres entrypoint refuse to initialize the cluster.
+                     "POSTGRES_PASSWORD_FILE": "/run/secrets/postgres.password",
                      "POSTGRES_DB": a.raw("POSTGRES_DB"),
                      "POSTGRES_INITDB_ARGS": "--encoding=UTF8 --locale=C",
                      "PGDATA": "/var/lib/postgresql/data"},
-        volumes=[vol("data/postgres", "/var/lib/postgresql")])
+        volumes=[vol("data/postgres", "/var/lib/postgresql"),
+                 vol("config/secrets", "/run/secrets", True)])
 
     s["synapse"] = service(a.raw("SYNAPSE_IMAGE"),
         environment={"SYNAPSE_SERVER_NAME": domain,

@@ -358,7 +358,7 @@ SCHEMA = {
     "RECORDER_USER": "local part of the recording bot",
     "RECORDER_PASSWORD": "first bot password (empty = generate)",
     "POSTGRES_USER": "PostgreSQL user",
-    "POSTGRES_PASSWORD": "PostgreSQL password (empty = generate)",
+    "POSTGRES_PASSWORD": "PostgreSQL password (empty = generate; stored 0600 in config/secrets/postgres.password)",
     "POSTGRES_DB": "PostgreSQL database",
     # bot passwords: 0600 files only
     "RECORDER_BOT_USERS": "bot accounts (existing, comma-separated)",
