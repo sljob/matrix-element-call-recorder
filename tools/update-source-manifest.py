@@ -82,7 +82,15 @@ for name in RUNTIME_FILES:
         raise SystemExit('Unsafe manifest path')
     if not target.is_file():
         raise SystemExit('Runtime file missing: ' + name)
-    files[name] = hashlib.sha256(target.read_bytes()).hexdigest()
+    data = target.read_bytes()
+    if b'\r\n' in data:
+        # Guard against the Windows CRLF/LF drift that broke SOURCE_COMMIT
+        # verification on Linux: git stores LF, raw.githubusercontent.com
+        # serves LF, so the hashed bytes must be LF too.
+        data = data.replace(b'\r\n', b'\n')
+        target.write_bytes(data)
+        print('Normalized CRLF to LF:', name)
+    files[name] = hashlib.sha256(data).hexdigest()
 manifest['files'] = dict(sorted(files.items()))
 path.write_text(json.dumps(manifest, indent=2) + '\n')
 print('Updated installer/sources.json:', len(files), 'files; commit the manifest together with sources.')

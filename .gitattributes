@@ -1,13 +1,41 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# Keep published hashes identical on Windows and Linux: every tracked text
+# file is stored and checked out with Unix LF endings, regardless of the
+# committer's core.autocrlf setting. Without this, raw.githubusercontent.com
+# (LF) and the working tree (CRLF) disagree and SOURCE_COMMIT verification
+# fails with SHA256 mismatch.
+* text=auto eol=lf
 
-# Keep published hashes identical on Windows and Linux.
+# Explicit for the files that matter most to the installer chain.
+VERSION text eol=lf
+answers.example text eol=lf
 *.md text eol=lf
 *.py text eol=lf
 *.sh text eol=lf
 *.js text eol=lf
 *.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
 *.txt text eol=lf
 *.example text eol=lf
+Dockerfile text eol=lf
 SHA256SUMS text eol=lf
 .gitattributes text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+LICENSE text eol=lf
+
+# Never touch true binaries.
+*.png -text
+*.jpg -text
+*.jpeg -text
+*.gif -text
+*.ico -text
+*.mp4 -text
+*.mp3 -text
+*.tar -text
+*.gz -text
+*.zip -text
+*.pem -text
+*.key -text
+*.crt -text
+

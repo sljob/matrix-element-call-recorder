@@ -11,6 +11,8 @@ manifest = json.loads((root / 'installer/sources.json').read_text())
 for name, digest in manifest['files'].items():
     data = (root / name).read_bytes()
     assert hashlib.sha256(data).hexdigest() == digest, 'Hash mismatch: ' + name
+    assert b'\r\n' not in data, 'CRLF endings in ' + name + \
+        ': run tools/update-source-manifest.py so GitHub (LF) and the manifest agree'
     if name.endswith('.py'):
         ast.parse(data.decode(), filename=name)
     elif name.endswith('.js'):
