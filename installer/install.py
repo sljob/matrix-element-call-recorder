@@ -604,6 +604,39 @@ def stage_sources(root):
             copy_source(rel, root)
 
 
+# A Dockerfile instruction that pulls the site CA into the image, e.g.
+#     COPY ca.crt /usr/local/share/ca-certificates/site-ca.crt
+# or the exec form: COPY ["ca.crt", "/usr/local/share/ca-certificates/..."].
+CA_CONTEXT_RE = re.compile(
+    r'(?im)^\s*COPY\s+(?:--[^\s]+\s+)*\[?\s*(?:"ca\.crt"|ca\.crt)\b')
+
+
+def dockerfiles_requiring_ca(context_root):
+    """Names of the build contexts (src/<name>) whose Dockerfile copies ca.crt."""
+    names = []
+    for dockerfile in sorted(Path(context_root).glob("*/Dockerfile")):
+        text = dockerfile.read_text(encoding="utf-8", errors="replace")
+        if CA_CONTEXT_RE.search(text):
+            names.append(dockerfile.parent.name)
+    return names
+
+
+def stage_ca_certs(root, prepared_tls):
+    """Stage the normalized CA as ca.crt into every build context that needs it.
+
+    Live `--install` failed during `docker compose build rec-worker-1` with
+        COPY ca.crt /usr/local/share/ca-certificates/site-ca.crt
+        -> '"/ca.crt": not found'
+    because the recorder build context never received the CA certificate.
+    Any Dockerfile executing `COPY ca.crt ...` must find ca.crt next to it.
+    """
+    ca_bytes = prepared_tls["CA_CERT_FILE"]
+    for name in dockerfiles_requiring_ca(root / "src"):
+        dest = root / "src" / name / "ca.crt"
+        dest.write_bytes(ca_bytes)
+        dest.chmod(0o644)
+
+
 def compose_escape(value):
     # Escape dollar signs for Compose interpolation; original values stay literal.
     if isinstance(value, str):
@@ -980,6 +1013,11 @@ def deploy(root, a, domain, worker_count, ports, certs, prepared_tls):
     (root / "src/recordings-auth/locales").mkdir(exist_ok=True)
     shutil.copyfile(SOURCE_ROOT / "locales/ru.json",
                     root / "src/recordings-auth/locales/ru.json")
+
+    # Every build context whose Dockerfile executes `COPY ca.crt ...` needs
+    # the normalized CA staged next to it, or `docker compose build` fails
+    # with '"/ca.crt": not found' (seen live on rec-worker-1).
+    stage_ca_certs(root, prepared_tls)
 
     compose = build_compose(root, a, domain, worker_count, ports, bot_accounts, internal)
     compose_file = root / "compose.json"

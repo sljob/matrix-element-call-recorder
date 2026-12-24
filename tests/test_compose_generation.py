@@ -7,6 +7,8 @@ because the pinned official image defaults were never applied, so every
 every generated service must carry a non-empty image or a build context.
 """
 import os
+import re
+import types
 
 import pytest
 
@@ -180,3 +182,79 @@ def test_homeserver_yaml_matches_postgres_secret_file(install_engine, tmp_path, 
         (root / "data" / "synapse" / "homeserver.yaml").read_text(encoding="utf-8"))
     assert homeserver["database"]["args"]["password"] == \
         _postgres_secret_path(root).read_text(encoding="utf-8").strip()
+
+
+# --------------------------------------------------------------------------
+# Build contexts: live `--install` failed during `docker compose build
+# rec-worker-1` with
+#     COPY ca.crt /usr/local/share/ca-certificates/site-ca.crt
+#     -> '"/ca.crt": not found'
+# because deploy() never staged the normalized CA certificate into the
+# recorder build context. Every src/*/Dockerfile that executes
+# `COPY ca.crt ...` must find ca.crt staged in its build context when
+# deploy() runs (recorder today; controller/pool/publisher/recordings-auth
+# are covered by the same rule so a future COPY cannot regress silently).
+# --------------------------------------------------------------------------
+
+def _copy_ca_crt_dockerfiles(src_root):
+    """Independent scan: src/<name> directories whose Dockerfile copies ca.crt."""
+    names = []
+    for dockerfile in sorted(src_root.glob("*/Dockerfile")):
+        for line in dockerfile.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.upper().startswith("COPY") and \
+                    re.search(r"\bca\.crt\b", stripped, re.IGNORECASE):
+                names.append(dockerfile.parent.name)
+                break
+    return names
+
+
+def test_deploy_stages_ca_crt_into_every_build_context_needing_it(
+        install_engine, tmp_path, monkeypatch):
+    """deploy() must leave ca.crt in every build context whose Dockerfile
+    executes `COPY ca.crt`, before `docker compose build` runs."""
+    needing = _copy_ca_crt_dockerfiles(install_engine.SOURCE_ROOT / "src")
+    assert "recorder" in needing, \
+        "expected src/recorder/Dockerfile to COPY ca.crt; test is vacuous"
+
+    prepared_tls = {"TLS_CERT_FILE": b"-----BEGIN CERTIFICATE-----\nleaf\n",
+                    "TLS_KEY_FILE": b"-----BEGIN PRIVATE KEY-----\nkey\n",
+                    "CA_CERT_FILE": b"-----BEGIN CERTIFICATE-----\nca\n"}
+    certs = {key: tmp_path / (key.lower() + ".pem")
+             for key in ("TLS_CERT_FILE", "TLS_KEY_FILE", "CA_CERT_FILE")}
+    for key, path in certs.items():
+        path.write_bytes(prepared_tls[key])
+
+    commands = []
+    monkeypatch.setattr(install_engine, "run",
+                        lambda cmd, **kwargs: commands.append(cmd))
+    monkeypatch.setattr(install_engine, "output", lambda cmd: "999")
+    monkeypatch.setattr(install_engine, "wait_for", lambda *args, **kwargs: None)
+    monkeypatch.setattr(install_engine, "register_users", lambda *args, **kwargs: None)
+    monkeypatch.setattr(install_engine, "write", lambda path, text, mode=0o600: None)
+    # chown is a deploy-time (POSIX) concern; the content contract is what
+    # this test pins and Windows test runs have no os.chown.
+    monkeypatch.setattr(install_engine.os, "chown",
+                        lambda *args, **kwargs: None, raising=False)
+    monkeypatch.setattr(
+        install_engine.subprocess, "run",
+        lambda *args, **kwargs: types.SimpleNamespace(returncode=0))
+
+    root = tmp_path / "install"
+    a = make_answers(install_engine)
+    install_engine.deploy(
+        root, a, "example.org", 2,
+        {"rec": 8788, "ec": 8090, "pub": 8899, "syn": 18008, "lk": 17880},
+        certs, prepared_tls)
+
+    for name in needing:
+        staged = root / "src" / name / "ca.crt"
+        assert staged.is_file(), \
+            "build context src/%s lacks ca.crt; docker compose build would fail" % name
+        assert staged.read_bytes() == prepared_tls["CA_CERT_FILE"], \
+            "src/%s/ca.crt must be the normalized CA certificate" % name
+
+    # The staged CA must be in place before the images are built.
+    build_cmds = [cmd for cmd in commands
+                  if cmd[:2] == ["docker", "compose"] and "build" in cmd]
+    assert build_cmds, "deploy() never invoked docker compose build"

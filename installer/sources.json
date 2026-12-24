@@ -29,7 +29,7 @@
     "installer/accounts.py": "473c7299d1a4e73c7d925acd5495c26a2a9b132e0d342d943bd94ad833481afa",
     "installer/answers.py": "959cee60b70f116f36a462e0242fc3aefaeeea75ff9186343b66e57c47b46389",
     "installer/import_secrets.py": "78cc0c75c73d259b4de6a86cb78c992788ca571ed24d9e8290c7b7eb575749ed",
-    "installer/install.py": "99d591bfd62cde9317b5e51f6d692efc0a0bdb2e2c13191bf3f722dea049d049",
+    "installer/install.py": "f0a8d370ab9315ca271dafc1a5811fe7b6d1280c5cad2b06584d4e1d515dd15a",
     "installer/sanitize.py": "362c3f7334ca364412bb8c998d656e3a90e1ca3b2ec3695542cb60207dc53167",
     "installer/shell.py": "c7dadd606958239978db05344b725ffec7bd696bd29c5398dbb6ac3f39421f10",
     "locales/en.json": "a1954ceaa4bb84f5ac4727376c39961e3941a55eb63c5d4929573a805e8cd298",
