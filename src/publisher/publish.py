@@ -35,9 +35,18 @@ PUBLIC_DIR = os.environ.get("PUBLIC_DIR", "/public")
 DOMAIN = os.environ.get("DOMAIN", "")
 LANG = os.environ.get("INSTALL_LANGUAGE", "ru")
 LOCALE_DIR = os.environ.get("RECORDINGS_LOCALE_DIR", "")
+# Seconds between two scans of OUTPUT_DIR. The old loop slept on `POLL`,
+# a constant that no longer existed, so the publisher died with
+# NameError right after the first scan.
+POLL_SECONDS = float(os.environ.get("RECORDINGS_POLL_SECONDS", "10"))
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import recordings_page  # noqa: E402
+try:
+    import recordings_page  # next to publish.py inside the image
+except ImportError:         # direct run from the repository checkout
+    sys.path.insert(0, os.path.join(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__))), "portal"))
+    import recordings_page  # noqa: E402
 
 
 def log(msg):
@@ -178,6 +187,27 @@ def already_published(mp4):
     return os.path.isfile(os.path.join(PUBLIC_DIR, base + "_web.mp4"))
 
 
+def scan_once(seen):
+    """One pass over OUTPUT_DIR; `seen` must survive between the passes.
+
+    A file still being written must not enter `seen`; returns True when
+    something was published in this pass."""
+    published = False
+    try:
+        for name in sorted(os.listdir(OUTPUT_DIR)):
+            mp4 = os.path.join(OUTPUT_DIR, name)
+            if not name.endswith(".mp4") or name.endswith(".tmp.mp4"):
+                continue
+            if mp4 in seen or already_published(mp4):
+                continue
+            if stable(mp4) and publish(mp4):
+                seen.add(mp4)
+                published = True
+    except (OSError, subprocess.SubprocessError) as exc:
+        log("scan error: %s" % exc)
+    return published
+
+
 def main():
     os.makedirs(PUBLIC_DIR, exist_ok=True)
     log("watching %s (public %s)" % (OUTPUT_DIR, PUBLIC_DIR))
@@ -185,19 +215,8 @@ def main():
     rebuild_page()
     seen = set()
     while True:
-        try:
-            for name in sorted(os.listdir(OUTPUT_DIR)):
-                mp4 = os.path.join(OUTPUT_DIR, name)
-                if not name.endswith(".mp4") or name.endswith(".tmp.mp4"):
-                    continue
-                if mp4 in seen or already_published(mp4):
-                    continue
-                # A file still being written must not enter `seen`.
-                if stable(mp4) and publish(mp4):
-                    seen.add(mp4)
-        except (OSError, subprocess.SubprocessError) as exc:
-            log("scan error: %s" % exc)
-        time.sleep(POLL)
+        scan_once(seen)
+        time.sleep(POLL_SECONDS)
 
 
 if __name__ == "__main__":

@@ -70,7 +70,18 @@ SOFT_MIGRATION_KEYS = (
     "RECORDINGS_LOCALE_DIR",
     "PORTAL_COOKIE_SECURE",
     "RECORDINGS_LOCALE",
+    # SOURCE_COMMIT (the published sources revision) is updated by the release
+    # workflow on an existing installation; that is an update, not a config
+    # change, and must not trip "config fingerprint mismatch".
+    "SOURCE_COMMIT",
 )
+
+# Keys whose real value is resolved (or generated) into 0600 files during
+# prepare_secrets() and written back into the answers object. Their answers
+# value is empty or ignored (the secret file wins), so including them in the
+# fingerprint would make every re-run compare a generated value against the
+# file's empty placeholder and fail with "config fingerprint mismatch".
+GENERATED_KEYS = ("POSTGRES_PASSWORD", "LIVEKIT_KEY", "LIVEKIT_SECRET")
 
 OFFICIAL_IMAGE_DEFAULTS = {
     "ELEMENT_WEB_IMAGE": "docker.io/vectorim/element-web@sha256:7050130b263bbcf0e4ad8da875a2821cd89dc55b2f04e93aaa13f682d013019e",
@@ -157,9 +168,12 @@ def fingerprint(cfg):
     """Stable fingerprint of the answers that matter for re-install safety.
 
     SOFT_MIGRATION_KEYS are excluded: introducing a new default key must not
-    invalidate an existing installation (soft migration).
+    invalidate an existing installation (soft migration). GENERATED_KEYS are
+    excluded as well: they are resolved into 0600 secret files at install
+    time, so their answers value does not identify the installation.
     """
-    reduced = {k: v for k, v in sorted(cfg.items()) if k not in SOFT_MIGRATION_KEYS}
+    excluded = set(SOFT_MIGRATION_KEYS) | set(GENERATED_KEYS)
+    reduced = {k: v for k, v in sorted(cfg.items()) if k not in excluded}
     return hashlib.sha256(json.dumps(reduced, sort_keys=True).encode()).hexdigest()
 
 
@@ -275,6 +289,64 @@ def normalize_tls(certs, domain):
 # --------------------------------------------------------------------------
 # pre-flight validation shared by --check and --install
 # --------------------------------------------------------------------------
+MIN_FREE_DISK_BYTES = 5 * 1024 ** 3
+
+
+def check_disk_space(path, min_free=MIN_FREE_DISK_BYTES):
+    """Refuse to start when the target filesystem is nearly full.
+
+    --install writes images, database and recording data into INSTALL_DIR;
+    a full disk mid-build leaves a half-initialized stack. The check runs
+    for --check and --install alike, before any Docker build is attempted.
+    """
+    target = Path(path)
+    while not target.exists() and target != target.parent:
+        target = target.parent          # INSTALL_DIR is created later; the
+    free = shutil.disk_usage(target).free  # parent sits on the same volume
+    if free < min_free:
+        fail(
+            "Not enough disk space on %s: %.1f GiB free, %.1f GiB required "
+            "before starting Docker builds. Free at least %.1f GiB on the "
+            "filesystem of %s." % (target, free / 2 ** 30, min_free / 2 ** 30,
+                                   min_free / 2 ** 30, path))
+    print("OK: disk space on %s: %.1f GiB free (minimum %.1f GiB)"
+          % (target, free / 2 ** 30, min_free / 2 ** 30), flush=True)
+
+
+def compose_project_ports(root):
+    """Host ports bound by containers of the compose project in `root`.
+
+    An update run re-runs the port check while the old stack is still up, so
+    ports already bound by this INSTALL_DIR's own containers are not blockers.
+    Docker compose labels every container with the project working_dir.
+    """
+    ports = set()
+    try:
+        data = output(["docker", "ps",
+                       "--filter", "label=com.docker.compose.project.working_dir="
+                       + str(root),
+                       "--format", "{{.Ports}}"])
+    except (subprocess.CalledProcessError, OSError):
+        return ports
+    for match in re.finditer(r":(\d+)->", data):
+        ports.add(int(match.group(1)))
+    return ports
+
+
+def check_ports_free(root, wanted):
+    """Fail when a required port is taken by something other than this
+    INSTALL_DIR's own compose project."""
+    own_ports = compose_project_ports(root)
+    for port in wanted:
+        if port in own_ports:
+            continue
+        with socket.socket() as s:
+            try:
+                s.bind(("0.0.0.0", port))
+            except OSError:
+                fail("TCP port is busy: " + str(port))
+
+
 def resolve_cert_paths(a, answers_path):
     certs = {}
     for key in ("TLS_CERT_FILE", "TLS_KEY_FILE", "CA_CERT_FILE"):
@@ -337,16 +409,12 @@ def validate_common(a, answers_path, check_ports=True):
         fail("INSTALL_DIR must be a dedicated directory inside /opt.")
     if not shutil.which("openssl"):
         fail("openssl is required: apt-get update && apt-get install -y openssl")
+    check_disk_space(root)
 
     certs = resolve_cert_paths(a, answers_path)
     validate_images(a)
-    if check_ports and not root.joinpath(".installer-release").is_file():
-        for port in all_tcp:
-            with socket.socket() as s:
-                try:
-                    s.bind(("0.0.0.0", port))
-                except OSError:
-                    fail("TCP port is busy: " + str(port))
+    if check_ports:
+        check_ports_free(root, all_tcp)
     return root, certs, domain, worker_count, ports, baseurl(domain)
 
 
@@ -405,6 +473,28 @@ def prepare_secrets(root, a, worker_count, domain):
     portal = secrets_dir / "portal.secret"
     if not portal.exists():
         write_secret(portal, secrets.token_hex(32))
+
+    # LiveKit API credentials. A live --install crashed jwt/livekit with
+    #   'LIVEKIT_KEY* / LIVEKIT_SECRET* and LIVEKIT_URL must be set'
+    #   '{"apiKey": ""}'
+    # because the empty answers values travelled straight into compose.json
+    # and livekit.yaml. Generate strong values on first install, keep them
+    # in generated-secrets.json (they survive an update run) and let an
+    # explicit answers pair win over generation.
+    provided_key = a.raw("LIVEKIT_KEY")
+    provided_secret = a.raw("LIVEKIT_SECRET")
+    if provided_key and provided_secret:
+        a["LIVEKIT_KEY"] = provided_key
+        a["LIVEKIT_SECRET"] = provided_secret
+    elif provided_key or provided_secret:
+        fail("LIVEKIT_KEY and LIVEKIT_SECRET must be set together, or both "
+             "left empty for generation.")
+    else:
+        internal.setdefault("livekit_key", secrets.token_hex(16))    # 32 chars
+        internal.setdefault("livekit_secret", secrets.token_urlsafe(32))
+        jwrite(secret_path, internal)
+        a["LIVEKIT_KEY"] = internal["livekit_key"]
+        a["LIVEKIT_SECRET"] = internal["livekit_secret"]
 
     # PostgreSQL password: never in compose env. It lives in this 0600 file,
     # mounted into the postgres container as POSTGRES_PASSWORD_FILE; Synapse
@@ -698,11 +788,20 @@ def build_compose(root, a, domain, worker_count, ports, bot_accounts, internal):
         ports=[f"127.0.0.1:{ports['lk']}:7880", "7881:7881",
                "7882:7882/udp", "3479:3479/udp", "30000-30020:30000-30020/udp"])
 
+    # Guard: an empty LIVEKIT_KEY made lk-jwt-service sign tokens with
+    # '{"apiKey": ""}' and LiveKit reject its own config. prepare_secrets()
+    # always resolves non-empty values; fail loudly instead of deploying a
+    # broken pair where jwt and livekit.yaml disagree.
+    livekit_key, livekit_secret = a.raw("LIVEKIT_KEY"), a.raw("LIVEKIT_SECRET")
+    livekit_url = "wss://" + domain + "/livekit-server"
+    if not livekit_key or not livekit_secret or not livekit_url:
+        fail("LIVEKIT_KEY, LIVEKIT_SECRET and LIVEKIT_URL must be non-empty "
+             "for the jwt service and livekit.yaml.")
     s["jwt"] = service(a.raw("JWT_IMAGE"),
         environment={
-            "LIVEKIT_URL": "wss://" + domain + "/livekit-server",
-            "LIVEKIT_KEY": a.raw("LIVEKIT_KEY"),
-            "LIVEKIT_SECRET": a.raw("LIVEKIT_SECRET"),
+            "LIVEKIT_URL": livekit_url,
+            "LIVEKIT_KEY": livekit_key,
+            "LIVEKIT_SECRET": livekit_secret,
             "LIVEKIT_FULL_ACCESS_HOMESERVERS": domain,
             "LIVEKIT_CS_API_URL_OVERRIDES": domain + "=http://synapse:8008",
             "SSL_CERT_FILE": "/site-ca.crt",
@@ -816,6 +915,21 @@ def build_compose(root, a, domain, worker_count, ports, bot_accounts, internal):
 # --------------------------------------------------------------------------
 # install orchestration
 # --------------------------------------------------------------------------
+def turn_domain(domain, server_ip):
+    """The TURN domain LiveKit accepts.
+
+    LiveKit refuses a single-label hostname ('TURN domain is not correct'),
+    which is exactly what happens when DOMAIN is a local name like `meet`.
+    TLS for TURN terminates on Traefik (external_tls: true), so LiveKit only
+    needs a value it can validate: a dotted name. The media IP of this
+    server qualifies.
+    """
+    if "." in domain:
+        return domain
+    ip = str(server_ip or "").strip()
+    return ip if "." in ip else domain
+
+
 def write_configs(root, a, domain, worker_count, certs, prepared_tls):
     for directory in ("certs", "config", "data/postgres", "data/synapse",
                       "data/controller", "out", "public", "well-known/.well-known/matrix"):
@@ -854,7 +968,9 @@ def write_configs(root, a, domain, worker_count, certs, prepared_tls):
         "room": {"auto_create": False},
         "rtc": {"tcp_port": 7881, "udp_port": 7882,
                 "use_external_ip": False, "node_ip": a.raw("SERVER_IP")},
-        "turn": {"enabled": True, "domain": domain, "external_tls": True,
+        "turn": {"enabled": True,
+                 "domain": turn_domain(domain, a.raw("SERVER_IP")),
+                 "external_tls": True,
                  "tls_port": 5350, "udp_port": 3479,
                  "relay_range_start": 30000, "relay_range_end": 30020},
         "logging": {"level": "info"},
@@ -1013,6 +1129,12 @@ def deploy(root, a, domain, worker_count, ports, certs, prepared_tls):
     (root / "src/recordings-auth/locales").mkdir(exist_ok=True)
     shutil.copyfile(SOURCE_ROOT / "locales/ru.json",
                     root / "src/recordings-auth/locales/ru.json")
+    # The recordings build context must carry recordings_page.py next to
+    # app.py: app.py imports it, and the live recordings container died with
+    # 'ModuleNotFoundError: No module named recordings_page' when the module
+    # lived only in src/portal/ (outside the build context).
+    shutil.copyfile(SOURCE_ROOT / "src/portal/recordings_page.py",
+                    root / "src/recordings-auth/recordings_page.py")
 
     # Every build context whose Dockerfile executes `COPY ca.crt ...` needs
     # the normalized CA staged next to it, or `docker compose build` fails

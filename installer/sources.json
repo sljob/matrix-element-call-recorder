@@ -29,7 +29,7 @@
     "installer/accounts.py": "473c7299d1a4e73c7d925acd5495c26a2a9b132e0d342d943bd94ad833481afa",
     "installer/answers.py": "959cee60b70f116f36a462e0242fc3aefaeeea75ff9186343b66e57c47b46389",
     "installer/import_secrets.py": "78cc0c75c73d259b4de6a86cb78c992788ca571ed24d9e8290c7b7eb575749ed",
-    "installer/install.py": "f0a8d370ab9315ca271dafc1a5811fe7b6d1280c5cad2b06584d4e1d515dd15a",
+    "installer/install.py": "3abfdcc3e941189e09acf08c787747622a890b09a6a0ae1ea766a5c299e3528f",
     "installer/sanitize.py": "362c3f7334ca364412bb8c998d656e3a90e1ca3b2ec3695542cb60207dc53167",
     "installer/shell.py": "c7dadd606958239978db05344b725ffec7bd696bd29c5398dbb6ac3f39421f10",
     "locales/en.json": "a1954ceaa4bb84f5ac4727376c39961e3941a55eb63c5d4929573a805e8cd298",
@@ -40,7 +40,7 @@
     "src/pool/pool-router.py": "7621ecf3f938911a61eac1d53ff85c3567daf6d10cda8b7e101d5a3b6c2715b3",
     "src/portal/recordings_page.py": "ecb19e3f8a3f205e3dc0eebc352b4f74204db5b2577970e33ec9dc552e9abd97",
     "src/publisher/Dockerfile": "a0b6fe356c6ca5e1dd2802fc93434cf2d6fe5823b834552389d1c67b144f8eb9",
-    "src/publisher/publish.py": "8c37b3d0c36f76744fc1e538b642c9b13b31b65258cf5c72fa439ee7f7dfb2ee",
+    "src/publisher/publish.py": "7ad4b6a2da6521ef15179b0d7bccc55fb07481e7f0607912a0d06533a1e6b377",
     "src/recorder/Dockerfile": "16cce1d345549a65e67312ea3b7b51cc7b2b6b17299eddda303703f40e0441cc",
     "src/recorder/entrypoint.sh": "cd41f40c07a9c75a388960a8731a8e5b61e1048e75ecfead998e80a515752d28",
     "src/recorder/p63-observer.js": "b1bacca55a3bb3f64a30f44b478121a6c171dce60f323b3d3be3ae91376cf68a",
@@ -48,7 +48,7 @@
     "src/recorder/package.json": "a31f0086d2b9a1c7a0ec83c4d62d05ac055bee9556195b4fe9a33a5e6dccc688",
     "src/recorder/pool-loopback-supervisor.py": "0028204a626f6d97565b8ff2d211b5c341c865a14249ce974981b0373e8dce8c",
     "src/recorder/server.js": "1786c39d4cee89249f0906b635918e9df11e915127b07136be10ececa5d7ccc0",
-    "src/recordings-auth/Dockerfile": "3c8ac9beb92318e9e93da9c8817f4b38d9c79fc700dfa6f60633dd17182b420d",
+    "src/recordings-auth/Dockerfile": "66ed9bdb51d670d18b85d2e6f8d90285f94c301f832a4ebaca25454f0b4439a5",
     "src/recordings-auth/app.py": "2466b9222f79ffea6998c07fd2d9aefbba2fc98b551a7e53b633294f37e388f8"
   },
   "schema": 1
