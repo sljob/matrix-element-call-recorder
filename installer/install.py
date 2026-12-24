@@ -1097,7 +1097,21 @@ def write_synapse_config(root, a, domain, internal):
                                   "msc4354_enabled": True},
         "matrix_rtc": {"transports": [{
             "type": "livekit", "livekit_service_url": baseurl(domain) + "/livekit-jwt-service"}]},
-        "rc_message": {"per_second": 0.5, "burst_count": 30},
+        "rc_message": {"per_second": 5, "burst_count": 50},
+        # Generous login/join limits: every recording start (p63-observer.js)
+        # AND every stop (server.js hangup cleanup) performs a Matrix login
+        # as @recorder/@recpool_*, and rapid test recordings hit Synapse's
+        # default rc_login (per_second ~0.1, burst 3) -> HTTP 429
+        # 'ERROR Login failed: 429', observer exit=1, stuck Stop button.
+        "rc_login": {
+            "address": {"per_second": 5, "burst_count": 30},
+            "account": {"per_second": 5, "burst_count": 30},
+            "failed_attempts": {"per_second": 1, "burst_count": 10},
+        },
+        "rc_joins": {
+            "local": {"per_second": 5, "burst_count": 20},
+            "remote": {"per_second": 1, "burst_count": 10},
+        },
         "rc_delayed_event_mgmt": {"per_second": 1, "burst_count": 20},
     }
     jwrite(synpath / "homeserver.yaml", synconfig)

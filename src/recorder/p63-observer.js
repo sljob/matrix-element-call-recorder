@@ -42,7 +42,8 @@ const OUT_FILE = process.env.OUT_FILE;
 const sleep = ms => new Promise(r=>setTimeout(r,ms));
 
 
-// Fresh Matrix login; persistent browser crypto store is created by Element Call.
+// Generic Matrix Client-Server API call (the login itself goes through
+// rawLogin()/loginWithRetry() so it can retry on 429).
 async function matrixRequest(path, method='GET', body, token) {
   const r = await fetch(SYN + path, {
     method,
@@ -55,13 +56,77 @@ async function matrixRequest(path, method='GET', body, token) {
   if (!r.ok) throw new Error('Matrix HTTP ' + r.status + ': ' + JSON.stringify(data));
   return data;
 }
-const login = await matrixRequest('/_matrix/client/v3/login', 'POST', {
-  type:'m.login.password',
-  identifier:{type:'m.id.user', user:REC_USER},
-  password:REC_PASS,
-  device_id:(process.env.REC_DEVICE_ID || 'RECORDER001'),
-  initial_device_display_name:'Conference recorder'
-});
+// LOGIN_RETRY_CACHE_V1: every recording start used to perform a fresh
+// Matrix login; rapid test recordings hit Synapse's default rc_login limit
+// ('ERROR Login failed: 429', observer exit=1). The access token is cached
+// in /tmp/.matrix-token.json (shared with server.js in this worker
+// container), validated via /account/whoami and refreshed on 401/403.
+const TOKEN_CACHE = '/tmp/.matrix-token.json';
+function readCachedToken() {
+  try {
+    const c = JSON.parse(fs.readFileSync(TOKEN_CACHE, 'utf8'));
+    if (c && c.token && c.user === REC_USER && c.userId && c.deviceId) return c;
+  } catch (e) {}
+  return null;
+}
+function writeCachedToken(token, uid, did) {
+  try {
+    fs.writeFileSync(TOKEN_CACHE, JSON.stringify({user: REC_USER, userId: uid, deviceId: did, token: token, savedAt: Date.now()}), {mode: 0o600});
+  } catch (e) { console.log('[AUTH] cannot write token cache: ' + e.message); }
+}
+async function tokenStillValid(token) {
+  try {
+    const r = await fetch(SYN + '/_matrix/client/v3/account/whoami', {
+      headers: {Authorization: 'Bearer ' + token},
+      signal: AbortSignal.timeout(10000)
+    });
+    if (r.status === 401 || r.status === 403) return false;
+    return r.status === 200;
+  } catch (e) { return false; }
+}
+async function rawLogin() {
+  const r = await fetch(SYN + '/_matrix/client/v3/login', {
+    method: 'POST',
+    headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({
+      type:'m.login.password',
+      identifier:{type:'m.id.user', user:REC_USER},
+      password:REC_PASS,
+      device_id:(process.env.REC_DEVICE_ID || 'RECORDER001'),
+      initial_device_display_name:'Conference recorder'
+    }),
+    signal: AbortSignal.timeout(20000)
+  });
+  let data = {};
+  try { data = await r.json(); } catch (e) {}
+  let retryAfterMs = data && data.retry_after_ms;
+  const headerAfter = parseInt((r.headers && r.headers.get) ? r.headers.get('retry-after') : '', 10);
+  if (!retryAfterMs && headerAfter > 0) retryAfterMs = headerAfter * 1000;
+  return {status: r.status, data: data, retryAfterMs: retryAfterMs};
+}
+async function loginWithRetry() {
+  const cached = readCachedToken();
+  if (cached && await tokenStillValid(cached.token)) {
+    console.log('[AUTH] Reusing cached Matrix token for ' + REC_USER);
+    return {access_token: cached.token, user_id: cached.userId, device_id: cached.deviceId};
+  }
+  let lastError = null;
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    const r = await rawLogin();
+    if (r.status === 200 && r.data && r.data.access_token) {
+      writeCachedToken(r.data.access_token, r.data.user_id, r.data.device_id);
+      return r.data;
+    }
+    if (r.status !== 429) throw new Error('Login failed: ' + r.status + ' ' + JSON.stringify(r.data || {}));
+    lastError = new Error('Login failed: 429 (rate limited)');
+    let wait = r.retryAfterMs || 1000 * Math.pow(2, attempt);
+    wait = Math.max(500, Math.min(30000, wait));
+    console.log('[AUTH] HTTP 429 rate limited, retry ' + attempt + '/5 in ' + Math.round(wait) + 'ms');
+    await sleep(wait);
+  }
+  throw lastError;
+}
+const login = await loginWithRetry();
 const accessToken = login.access_token;
 const userId = login.user_id;
 const deviceId = login.device_id;

@@ -34,9 +34,41 @@ const alive = pid => { try { process.kill(pid, 0); return true; } catch { return
 
 // Matrix API: login + clear call.member
 
-// MATRIX_HANGUP_V06
+// MATRIX_HANGUP_V06 + LOGIN_RETRY_CACHE_V1: the stop path used to login on
+// every hangup; rapid test recordings hit Synapse's default rc_login and
+// died with 'ERROR Login failed: 429'. The token is now cached in
+// /tmp/.matrix-token.json (shared with p63-observer.js in this worker
+// container), validated via /account/whoami and retried with backoff on 429.
+const TOKEN_CACHE = '/tmp/.matrix-token.json';
+function readCachedToken() {
+  try {
+    const c = JSON.parse(fs.readFileSync(TOKEN_CACHE, 'utf8'));
+    if (c && c.token && c.user === REC_USER && c.userId) return c;
+  } catch {}
+  return null;
+}
+function writeCachedToken(token, uid, did) {
+  try {
+    fs.writeFileSync(TOKEN_CACHE, JSON.stringify({user: REC_USER, userId: uid, deviceId: did, token: token, savedAt: Date.now()}), {mode: 0o600});
+  } catch {}
+}
+async function tokenStillValid(token) {
+  try {
+    const r = await fetch(SYN + '/_matrix/client/v3/account/whoami', {
+      headers: {Authorization: 'Bearer ' + token},
+      signal: AbortSignal.timeout(10000)
+    });
+    if (r.status === 401 || r.status === 403) return false;
+    return r.status === 200;
+  } catch { return false; }
+}
 async function matrixLogin() {
-  for (let _a = 0; _a < 3; _a++) {
+  const cached = readCachedToken();
+  if (cached && await tokenStillValid(cached.token)) {
+    trace('hangup: reusing cached Matrix token');
+    return {token: cached.token, userId: cached.userId};
+  }
+  for (let attempt = 1; attempt <= 5; attempt++) {
     const r = await fetch(SYN + '/_matrix/client/v3/login', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
@@ -48,11 +80,26 @@ async function matrixLogin() {
       }),
       signal: AbortSignal.timeout(10000)
     });
-    const d = await r.json();
-    if (r.ok) return {token: d.access_token, userId: d.user_id};
-    if (r.status === 429 && _a < 2) { trace('hangup: 429, retry 3s'); await sleep(3000); continue; }
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && d.access_token) {
+      writeCachedToken(d.access_token, d.user_id, d.device_id);
+      return {token: d.access_token, userId: d.user_id};
+    }
+    if (r.status === 429 && attempt < 5) {
+      let wait = d && d.retry_after_ms ? parseInt(d.retry_after_ms, 10) : 0;
+      if (!wait) {
+        const h = parseInt(r.headers.get('retry-after') || '', 10);
+        if (h > 0) wait = h * 1000;
+      }
+      if (!wait) wait = 1000 * Math.pow(2, attempt);
+      wait = Math.max(500, Math.min(30000, wait));
+      trace('hangup: 429, retry ' + attempt + '/5 in ' + wait + 'ms');
+      await sleep(wait);
+      continue;
+    }
     throw new Error('Login failed: ' + r.status);
   }
+  throw new Error('Login failed: 429');
 }
 
 async function matrixHangup(room) {

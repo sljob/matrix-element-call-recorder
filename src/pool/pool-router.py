@@ -48,6 +48,24 @@ def snapshot():
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(WORKERS)) as pool:
         return list(pool.map(read, WORKERS))
 
+
+def live_active(data):
+    """Active jobs whose observer process is still running.
+
+    A worker lists a job in /health only while its observer lives; an entry
+    with observerAlive=false is a process that already exited (crash,
+    'observer exit=1'). Reporting it as active left the Stop button stuck
+    on 409 Conflict: the job was dead but still counted as recording."""
+    return [job for job in (data.get('active') or [])
+            if job.get('observerAlive') is not False]
+
+
+def room_owner(states, room):
+    """Workers that still run `room` (a dead observer means the job is gone)."""
+    return [w for w, data in states
+            if data and any(j.get('room') == room for j in live_active(data))]
+
+
 def reconcile_reservations(states, now):
     """Drop reservations of jobs that left the active states. RESERVE_GRACE
     keeps a reservation briefly after completion so a retry cannot
@@ -56,7 +74,7 @@ def reconcile_reservations(states, now):
         rid, ts = _reserved[url]
         active_here = False
         for _w, data in states:
-            if data and any(j.get('room') == rid for j in data['active']):
+            if data and any(j.get('room') == rid for j in live_active(data)):
                 active_here = True
                 break
         if not active_here and now - ts > RESERVE_GRACE:
@@ -85,7 +103,7 @@ class Handler(BaseHTTPRequestHandler):
             now = time.time()
             reconcile_reservations(states, now)
             ready = sum(data is not None for _, data in states)
-            active = [dict(job, worker=w['name']) for w, data in states if data for job in data['active']]
+            active = [dict(job, worker=w['name']) for w, data in states if data for job in live_active(data)]
             reserved = [{'room': rid, 'worker': url} for url, (rid, _ts) in _reserved.items()]
             self.reply(200 if ready == len(WORKERS) else 503,
                 {'status': 'ok' if ready == len(WORKERS) else 'degraded', 'active': active,
@@ -107,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
             states = snapshot()
             now = time.time()
             reconcile_reservations(states, now)
-            owners = [w for w, data in states if data and any(j.get('room') == room for j in data['active'])]
+            owners = room_owner(states, room)
             if self.path == '/start':
                 if owners: return self.reply(409, {'error': 'recording already active'})
                 if any(data is None for _, data in states):
@@ -115,7 +133,7 @@ class Handler(BaseHTTPRequestHandler):
                 # A worker reserved for another room is skipped; a reservation
                 # older than RESERVE_TTL no longer blocks allocation.
                 free = [w for w, data in states
-                        if not data['active']
+                        if not live_active(data)
                         and ((_reserved.get(w['url']) or (None, 0))[0] in (room, None)
                              or now - (_reserved.get(w['url']) or (None, 0))[1] > RESERVE_TTL)]
                 if not free: return self.reply(409, {'error': 'all recording workers are busy'})
@@ -131,6 +149,15 @@ class Handler(BaseHTTPRequestHandler):
             if len(owners) > 1: return self.reply(409, {'error': 'multiple workers own this room'})
             if not owners:
                 code = 503 if any(data is None for _, data in states) else 404
+                if code == 404:
+                    # Stale state reconciliation: every worker answered and
+                    # none runs the room (observer crashed / job finished).
+                    # Drop a leftover reservation so a new start is not
+                    # refused as double-booked and the UI cannot stick.
+                    for url in list(_reserved):
+                        if _reserved[url][0] == room:
+                            _reserved.pop(url, None)
+                    return self.reply(404, {'error': 'recording not located', 'reconciled': True})
                 return self.reply(code, {'error': 'recording not located'})
             code, result = request(owners[0]['url'] + '/stop', obj, timeout=80)
             if code == 200 and result.get('closed') is not True:

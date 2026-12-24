@@ -366,6 +366,43 @@ def release_worker(url, room_id):
             _reserved.pop(url, None)
 
 
+def worker_lost(url, room_id):
+    """True when the worker answers /health but no longer runs this room.
+
+    A crashed observer (exit=1) makes the worker drop the job from its
+    active list immediately. A worker that does not answer at all returns
+    False: a transient network blip must not clear a live job.
+    """
+    h = worker_health(url) if url else None
+    if h is None:
+        return False
+    return room_id not in (h.get("active_rooms") or [])
+
+
+def _reconcile_stale(job, url, room_id):
+    """Clear an active job the worker no longer runs (observer exit=1).
+
+    Live Ubuntu trace: the observer crashed, the worker dropped the job,
+    but the controller kept state 'recording'/'processing' forever - the
+    button showed a stuck 'Recording in progress' and stop() answered
+    409 Conflict. Reconciliation clears the active state immediately;
+    the publisher may still flip the job to 'finished' once the file
+    appears in public. Callers hold _lock.
+    """
+    job["state"] = "stopped"
+    job.setdefault("endedAt", int(time.time()))
+    held = _reserved.get(url)
+    if held and held[0] == room_id:
+        _reserved.pop(url, None)
+    if _worker_busy.get(url) == room_id:
+        _worker_busy.pop(url, None)
+    _write_meta(job)
+    persist()
+    app.logger.info("reconciled stale recording room=%s worker=%s", room_id, url)
+    return {"ok": True, "state": "stopped", "status": "stopped",
+            "file": job.get("file"), "note": "reconciled stale job"}
+
+
 # --------------------------------------------------------------------------
 # job state
 # --------------------------------------------------------------------------
@@ -497,22 +534,33 @@ def poll_job(room_id):
         return {"state": "idle", "room": room_id}
     if job.get("state") in ("finished", "error"):
         return job
+    if job.get("state") == "stopped":
+        # A reconciled job may still be published a moment later by the
+        # publisher: flip to finished once the file is visible in public.
+        if _published(job):
+            job["state"] = "finished"
+            job.setdefault("endedAt", int(time.time()))
+            _write_meta(job)
+            persist()
+        return job
     url = job.get("worker")
-    if job.get("state") == "recording" and url:
+    if job.get("state") in ("recording", "stopping") and url:
         h = worker_health(url)
-        active = (h or {}).get("active_rooms") or []
-        if room_id in active:
-            pass                            # still recording
+        if h is None:
+            pass                            # worker unreachable: keep ownership
+        elif room_id in (h.get("active_rooms") or []):
+            pass                            # still recording / stopping
         elif _published(job):
             job["state"] = "finished"
             job.setdefault("endedAt", int(time.time()))
             _write_meta(job)
         else:
-            job["state"] = "processing"      # worker finished, publisher working
-    elif job.get("state") == "stopping":
-        if _published(job):
-            job["state"] = "finished"
-            _write_meta(job)
+            # STALE-JOB RECONCILIATION: the worker no longer runs the job
+            # (observer exit=1, crash or natural end) and nothing was
+            # published. Clear the active state immediately - the status
+            # reports recording: false and stop() can no longer answer
+            # 409 forever - while the publisher may still finish the file.
+            _reconcile_stale(job, url, room_id)
     elif job.get("state") == "processing":
         if _published(job):
             job["state"] = "finished"
@@ -540,6 +588,7 @@ def status():
     if not room_id:
         return jsonify({
             "ok": True, "state": "idle", "status": "inactive", "room": "",
+            "recording": False,
             "rows": list(_jobs.values()),
             "active": [j for j in _jobs.values() if j.get("state") in ACTIVE_STATES],
         })
@@ -549,6 +598,7 @@ def status():
     body["room"] = room_id
     state = body.setdefault("state", "idle")
     body.setdefault("status", _LEGACY_STATUS.get(state, "inactive"))
+    body["recording"] = state in ("recording", "stopping")
     return jsonify(body)
 
 
@@ -663,10 +713,21 @@ def stop():
         if job.get("startedBy") not in (user_id, "") and power < MIN_POWER:
             return jsonify({"ok": False, "error": "power level too low",
                             "error_text": "You do not have permission to control recordings"}), 403
+        url = job.get("worker")
+        # STALE-JOB RECONCILIATION: if the worker no longer runs the job
+        # (observer exit=1 / crash), or the job was already reconciled by
+        # poll_job(), answer 200 'stopped' instead of 409/502 - the Stop
+        # button must never stay stuck on "Recording in progress".
+        if (job.get("state") in ("stopped", "processing")
+                or worker_lost(url, room_id)):
+            return jsonify(_reconcile_stale(job, url, room_id)), 200
         if job.get("state") not in ("recording", "stopping"):
             return jsonify(ok=False, error="job not active"), 409
-        url = job.get("worker")
         code, body = worker_post(url, "/stop", {"room": room_id})
+        if code == 404:
+            # The worker already lost the job (observer crash): the same
+            # reconciliation instead of a 502 that leaves the button stuck.
+            return jsonify(_reconcile_stale(job, url, room_id)), 200
         if code not in (200, 202):
             return jsonify({"ok": False, "error": "worker rejected stop",
                             "detail": body}), 502
