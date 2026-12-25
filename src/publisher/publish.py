@@ -110,17 +110,47 @@ def stable(mp4):
     return ffprobe(mp4)["duration"] is not None
 
 
+def remux_faststart(src_mp4, target_mp4):
+    """Repackage the worker's fragmented MP4 as a standard faststart file.
+
+    The recorder captures with -movflags +frag_keyframe+empty_moov+
+    default_base_moof; such a file has no unified moov atom at the start,
+    and Chrome's <video> then caps playback at the first fragment duration
+    (a 219-second / 12 MB recording played only 0:16). ``ffmpeg -c copy
+    -movflags +faststart`` rebuilds the index without re-encoding. Falls
+    back to a raw byte copy only when ffmpeg is missing or fails, so
+    publication itself never breaks.
+    """
+    try:
+        p = subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", src_mp4,
+             "-c", "copy", "-movflags", "+faststart", target_mp4],
+            capture_output=True, timeout=3600)
+        if p.returncode == 0 and os.path.getsize(target_mp4) > 0:
+            return True
+        detail = (p.stderr or b"").decode("utf-8", "replace").strip()
+        log("faststart remux failed (rc=%s %s); publishing the raw file"
+            % (p.returncode, detail[-200:]))
+    except (OSError, subprocess.SubprocessError) as exc:
+        log("faststart remux unavailable (%s); publishing the raw file" % exc)
+    shutil.copyfile(src_mp4, target_mp4)
+    return False
+
+
 def publish(mp4):
     base = base_of(os.path.basename(mp4))
     if not base:
         return False
-    probed = ffprobe(mp4)
-    duration = probed["duration"] or 0
     web = os.path.join(PUBLIC_DIR, base + "_web.mp4")
     temporary = web + ".tmp"
-    shutil.copyfile(mp4, temporary)
+    remux_faststart(mp4, temporary)
     os.chmod(temporary, 0o644)
     os.replace(temporary, web)
+
+    # Probe the PUBLISHED file, not the worker output: the .meta duration
+    # must match the faststart remux the browser actually plays.
+    probed = ffprobe(web)
+    duration = probed["duration"] or 0
 
     mp3 = os.path.join(PUBLIC_DIR, base + "_audio.mp3")
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", web,

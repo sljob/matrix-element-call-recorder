@@ -170,6 +170,51 @@ def human_duration(seconds):
     return "%d:%02d:%02d" % (hours, minutes, secs) if hours else "%d:%02d" % (minutes, secs)
 
 
+def parse_range(range_header, size):
+    """Parse a single HTTP 'Range: bytes=' header against `size`.
+
+    Returns an inclusive (start, end) pair for one byte range, or None when
+    the request must fall back to the full 200 response (missing, non-byte
+    or multi-range requests). Raises ValueError for a syntactically valid
+    range that lies entirely outside the file - the caller answers with
+    HTTP 416. This is what lets Chrome seek inside a recording: without
+    Accept-Ranges/206 support the <video> element could not read past the
+    first fragment and capped playback at 0:16 of a 219s file. The helper
+    lives here so the portal (recordings-auth) and any other server of the
+    same files share one parser.
+    """
+    if not range_header or not range_header.startswith("bytes=") \
+            or "," in range_header:
+        return None
+    spec = range_header[len("bytes="):].strip()
+    if "-" not in spec:
+        return None
+    first, last = spec.split("-", 1)
+    first, last = first.strip(), last.strip()
+    if first == "":
+        if not last.isdigit():
+            return None
+        length = int(last)
+        if size <= 0:
+            raise ValueError("empty file")
+        if length <= 0:
+            raise ValueError("empty suffix range")
+        return (max(0, size - length), size - 1)
+    if not first.isdigit():
+        return None
+    start = int(first)
+    if start >= size:
+        raise ValueError("start beyond end of file")
+    if last == "":
+        return (start, size - 1)
+    if not last.isdigit():
+        return None
+    end = min(int(last), size - 1)
+    if end < start:
+        return None
+    return (start, end)
+
+
 def when_text(base, mtime, lang):
     """The timestamp comes from the file name: it is the moment the call
     started, not when publication finished, and it survives archive copies."""

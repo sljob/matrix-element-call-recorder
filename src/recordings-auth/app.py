@@ -396,7 +396,61 @@ def serve_file(filename):
     if os.path.commonpath([full, os.path.realpath(PUBLIC_DIR)]) != os.path.realpath(PUBLIC_DIR) \
             or not os.path.isfile(full):
         abort(404)
-    return send_file(full, conditional=True)
+    return _serve_media(full, filename)
+
+
+def _media_mimetype(filename):
+    if filename.endswith("_web.mp4"):
+        return "video/mp4"
+    if filename.endswith("_audio.mp3"):
+        return "audio/mpeg"
+    return "image/jpeg"
+
+
+def _stream(path, offset, length):
+    """Stream exactly `length` bytes from `offset` without loading the whole
+    file into memory (recordings can be far larger than one fragment)."""
+    remaining = length
+    with open(path, "rb") as fh:
+        fh.seek(offset)
+        while remaining > 0:
+            chunk = fh.read(min(256 * 1024, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+
+def _serve_media(full, filename):
+    """Media response with Accept-Ranges and single-range 206 support.
+
+    A fragmented MP4 served without Range support made Chrome's <video>
+    cap playback at the first fragment (0:16 of a 219s recording). The
+    publisher now remuxes to faststart; this endpoint makes seeking and
+    full-duration playback reliable on top of that.
+    """
+    mimetype = _media_mimetype(filename)
+    size = os.path.getsize(full)
+    range_header = request.headers.get("Range", "")
+    try:
+        bounds = recordings_page.parse_range(range_header, size) \
+            if range_header else None
+    except ValueError:
+        return Response(status=416, headers={
+            "Accept-Ranges": "bytes",
+            "Content-Range": "bytes */%d" % size})
+    if bounds is not None:
+        start, end = bounds
+        length = end - start + 1
+        return Response(_stream(full, start, length), status=206,
+                        mimetype=mimetype, headers={
+                            "Accept-Ranges": "bytes",
+                            "Content-Range": "bytes %d-%d/%d"
+                                             % (start, end, size),
+                            "Content-Length": str(length)})
+    response = send_file(full, conditional=True, mimetype=mimetype)
+    response.headers["Accept-Ranges"] = "bytes"
+    return response
 
 
 # --------------------------------------------------------------------------

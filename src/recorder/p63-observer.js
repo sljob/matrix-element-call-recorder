@@ -153,6 +153,13 @@ const browser = await puppeteer.launch({
   handleSIGINT: false,
   handleSIGTERM: false,
 
+  // NO_AUTOMATION_INFOBAR_V1: --enable-automation (a Chromium default arg)
+  // paints the white "Chrome is being controlled by automated test
+  // software" banner at the top of the window - and x11grab records it into
+  // every video. Dropping that default arg (plus --disable-infobars in
+  // args below) keeps the recording clean.
+  ignoreDefaultArgs: ['--enable-automation'],
+
   executablePath:'/usr/bin/chromium', headless:false,
   env:{...process.env, PULSE_SERVER:'unix:/tmp/pulse/native', DISPLAY:':99'},
   args:['--unsafely-treat-insecure-origin-as-secure=http://127.0.0.1:8090,http://call:8080',
