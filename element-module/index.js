@@ -611,7 +611,7 @@ class RecorderModule {
       // Diagnostics handle for the browser console; never used by the code itself.
       try {
         window.__pluginRecorder = Object.freeze({
-          version: "0.2.0-rc1",
+          version: "0.2.0",
           origin: window.location.origin,
           apiBase: this.cfg.apiBase,
           stores: this.stores,

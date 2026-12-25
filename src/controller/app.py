@@ -30,7 +30,7 @@ import time
 import requests
 from flask import Flask, jsonify, request
 
-PLUGIN_VERSION = os.environ.get("PLUGIN_VERSION", "0.2.0-rc1")
+PLUGIN_VERSION = os.environ.get("PLUGIN_VERSION", "0.2.0")
 PORT = int(os.environ.get("PORT", "8765"))
 
 

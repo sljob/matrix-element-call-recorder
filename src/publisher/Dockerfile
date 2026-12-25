@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY publish.py recordings_page.py ./
 COPY locales/ ./locales/
 
-ARG PLUGIN_VERSION=0.2.0-rc1
+ARG PLUGIN_VERSION=0.2.0
 ENV PLUGIN_VERSION=${PLUGIN_VERSION}
 
 # No HTTP surface: this container only writes files, so no EXPOSE and no

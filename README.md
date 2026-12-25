@@ -2,6 +2,50 @@
 
 [Русский README](README.ru.md)
 
+**Version:** 0.2.0
+## Choose Your Deployment Mode (Standalone Stack vs. Addons for Existing Servers)
+
+Two deployment modes are supported:
+
+**Standalone Stack** — install a complete new server (Synapse, PostgreSQL, Element Web/Call, LiveKit, Traefik, recording controller, worker pool, recordings portal and publisher). See [New installation](#new-installation):
+
+```bash
+cp answers.example /root/answers.conf
+bash install.sh --check   /root/answers.conf
+bash install.sh --install /root/answers.conf
+```
+
+**Addons for Existing Servers** — install only the directories under `addons/` into a server you already run, without touching its compose, Traefik configuration or homeserver.yaml:
+
+| Addon | What it adds | Docs |
+| --- | --- | --- |
+| `addons/plugin-recorder` | E2EE recorder button + recordings archive for an existing Traefik-based server | [README](addons/plugin-recorder/README.md) |
+| `addons/plugin-recorder-nginx` | E2EE recorder button + recordings archive for an existing server where Element Web sits behind your own nginx | [README](addons/plugin-recorder-nginx/README.md) · [START-HERE](addons/plugin-recorder-nginx/START-HERE.EN.md) |
+| `addons/staff-directory` | Optional Staff (Сотрудники) directory: one bot and one private room | [README](addons/staff-directory/README.md) |
+
+### Quick starts for existing servers
+
+- **addons/plugin-recorder** (Traefik edition):
+  ```bash
+  cp answers.example /root/answers-plugin.conf && chmod 600 /root/answers-plugin.conf
+  # edit /root/answers-plugin.conf: DOMAIN, PLUGIN_DIR, RECORDER_ACCOUNTS, RECORDER_PASSWORDS
+  bash install.sh --check   /root/answers-plugin.conf
+  bash install.sh --install /root/answers-plugin.conf
+  ```
+- **addons/plugin-recorder-nginx** (nginx edition):
+  ```bash
+  cp answers.example /root/answers.env && chmod 600 /root/answers.env
+  # edit /root/answers.env: DOMAIN, paths, bot passwords (files only)
+  bash install.sh --check   /root/answers.env
+  bash install.sh --install /root/answers.env
+  bash install.sh --verify  /root/answers.env
+  ```
+- **addons/staff-directory**: on a new server set `STAFF_DIRECTORY_ENABLED=true` in `answers.conf`; on an existing server run `bash addons/staff-directory/install.sh` or `bash addons/staff-directory/standalone.sh`.
+
+
+
+
+
 Browser-based conference recording using Chromium, Puppeteer and FFmpeg. This release replaces encoded installer payloads with readable files downloaded from **sljob/matrix-element-call-recorder**. The recorder participates in the call as a Matrix client with E2EE keys; it does not break encryption.
 
 ## What this project does
