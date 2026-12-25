@@ -86,12 +86,93 @@ def test_publish_remuxes_to_faststart_and_probes_web(publisher, tmp_path,
 
     web = public / "rec-1700000000000_web.mp4"
     assert web.read_bytes() == b"REMUXED-FASTSTART"
-    # The .meta duration comes from the remuxed file the browser plays.
-    assert probed and probed[0] == str(web)
+    # The .meta duration comes from a probe of the remuxed file the
+    # browser plays (remux itself also probes source and output).
+    assert probed and str(web) in probed
     meta = json.loads((public / "rec-1700000000000.meta").read_text(
         encoding="utf-8"))
     assert meta["duration"] == 219.0
     assert meta["width"] == 1280 and meta["has_audio"] is True
+
+
+def test_publish_rejects_truncated_remux_and_reencodes(publisher, tmp_path,
+                                                        monkeypatch):
+    """The live 16.704s bug: '-c copy' on a fragmented input truncated a
+    118.15s recording to the first 250-frame fragment. The duration guard
+    must detect it and re-encode with libx264 while preserving duration."""
+    module = publisher
+    out = tmp_path / "out"
+    public = tmp_path / "public"
+    mp4 = out / "rec-1700000000002.mp4"
+    mp4.write_bytes(b"fragmented-mp4")
+    web = public / "rec-1700000000002_web.mp4"
+    temporary = str(web) + ".tmp"
+
+    durations = {str(mp4): 118.15, temporary: 16.704}
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        cmd = list(cmd)
+        if cmd and cmd[0] == "ffmpeg":
+            calls.append(cmd)
+            if "libx264" in cmd:
+                Path(cmd[-1]).write_bytes(b"REENCODED-FULL")
+                durations[temporary] = 118.15     # re-encode keeps duration
+            else:
+                Path(cmd[-1]).write_bytes(b"TRUNCATED-COPY")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def fake_ffprobe(path):
+        return {"duration": durations.get(str(path), 0),
+                "types": ["video", "audio"], "width": 1280,
+                "height": 720, "audio_codec": "aac"}
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    monkeypatch.setattr(module, "ffprobe", fake_ffprobe)
+    monkeypatch.setattr(module, "rebuild_page", lambda: True)
+
+    assert module.publish(str(mp4)) is True
+    assert any("libx264" in c for c in calls), \
+        "a truncated -c copy remux must trigger the re-encode fallback"
+    reencode = [c for c in calls if "libx264" in c][0]
+    for flag in ("-fflags", "+genpts", "-preset", "veryfast", "+faststart"):
+        assert flag in reencode
+    assert web.read_bytes() == b"REENCODED-FULL"
+
+
+def test_publish_accepts_copy_remux_that_keeps_duration(publisher, tmp_path,
+                                                        monkeypatch):
+    """A clean (non-fragmented) capture must stay on the fast '-c copy'
+    path - the duration guard must not force a re-encode."""
+    module = publisher
+    out = tmp_path / "out"
+    public = tmp_path / "public"
+    mp4 = out / "rec-1700000000003.mp4"
+    mp4.write_bytes(b"clean-mp4")
+    web = public / "rec-1700000000003_web.mp4"
+    temporary = str(web) + ".tmp"
+
+    durations = {str(mp4): 71.95, temporary: 71.90}
+
+    def fake_run(cmd, **kwargs):
+        cmd = list(cmd)
+        if cmd and cmd[0] == "ffmpeg":
+            Path(cmd[-1]).write_bytes(b"COPY-FASTSTART")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    monkeypatch.setattr(module, "ffprobe",
+                        lambda path: {"duration": durations.get(str(path), 0),
+                                      "types": ["video", "audio"],
+                                      "width": 1280, "height": 720,
+                                      "audio_codec": "aac"})
+    monkeypatch.setattr(module, "rebuild_page", lambda: True)
+
+    assert module.publish(str(mp4)) is True
+    assert web.read_bytes() == b"COPY-FASTSTART", \
+        "a remux that keeps duration must not fall through to a re-encode"
 
 
 def test_publish_falls_back_to_raw_copy_when_remux_fails(publisher, tmp_path,
@@ -218,4 +299,45 @@ def test_observer_suppresses_the_automation_infobar():
         "the args list must keep --disable-infobars"
     # The observer still owns its signals.
     assert "handleSIGINT: false" in src
+
+
+# ------------------------------------------- 16.704s truncation + audio route
+
+def test_observer_records_a_standard_unfragmented_mp4():
+    """stopAll() sends 'q' and waits for ffmpeg's exit: the capture must not
+    be fragmented, or '-c copy' publication truncates it at the first
+    250-frame fragment (16.704s at 15 fps)."""
+    src = OBSERVER.read_text(encoding="utf-8")
+    assert "+empty_moov" not in src and "empty_moov" not in src, \
+        "the capture must not use the +empty_moov fragmented flag"
+    assert "frag_keyframe" not in src and "default_base_moof" not in src, \
+        "the capture must not use fragmented movflags"
+    # The clean-exit stop path that makes the unified moov possible.
+    assert "ff.stdin.write('q')" in src
+
+
+def test_observer_pins_chromium_audio_to_recsink():
+    """Chromium must output call audio into recsink so the ffmpeg pulse
+    input (recsink.monitor) actually records the remote participants."""
+    src = OBSERVER.read_text(encoding="utf-8")
+    assert "PULSE_SINK:'recsink'" in src, \
+        "puppeteer.launch env must pin PULSE_SINK=recsink"
+    assert "PULSE_SOURCE:'recsink.monitor'" in src, \
+        "puppeteer.launch env must pin PULSE_SOURCE=recsink.monitor"
+    assert "'recsink.monitor'" in src, \
+        "the ffmpeg pulse input must keep recording recsink.monitor"
+
+
+def test_entrypoint_pins_the_default_pulse_sink():
+    """entrypoint.sh must export the recsink route and make recsink the
+    PulseAudio default sink before Chromium starts."""
+    src = (ROOT / "src" / "recorder" / "entrypoint.sh").read_text(
+        encoding="utf-8")
+    assert "export PULSE_SINK=recsink" in src
+    assert "export PULSE_SOURCE=recsink.monitor" in src
+    assert "pactl set-default-sink recsink" in src, \
+        "Chromium routes audio to the DEFAULT sink; recsink must be it"
+    # The exports must happen before Chromium starts (before the exec).
+    assert src.index("export PULSE_SINK=recsink") < src.index("exec node")
+    assert src.index("pactl set-default-sink recsink") < src.index("exec node")
 

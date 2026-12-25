@@ -111,28 +111,61 @@ def stable(mp4):
 
 
 def remux_faststart(src_mp4, target_mp4):
-    """Repackage the worker's fragmented MP4 as a standard faststart file.
+    """Repackage the worker's MP4 as a standard faststart file, whole length.
 
-    The recorder captures with -movflags +frag_keyframe+empty_moov+
-    default_base_moof; such a file has no unified moov atom at the start,
-    and Chrome's <video> then caps playback at the first fragment duration
-    (a 219-second / 12 MB recording played only 0:16). ``ffmpeg -c copy
-    -movflags +faststart`` rebuilds the index without re-encoding. Falls
-    back to a raw byte copy only when ffmpeg is missing or fails, so
-    publication itself never breaks.
+    The recorder used to capture fragmented (+frag_keyframe+empty_moov+...
+    moof chunks); '-c copy' remuxing truncated such inputs at the first
+    250-frame fragment - a 118.15s and a 71.95s recording both came out
+    16.704000s (250 frames / 15 fps). The capture is no longer fragmented
+    (stopAll() lets ffmpeg finalize a unified moov), and this guard keeps
+    the publisher safe for any older/fragmented file:
+
+      1. fast '-c copy +faststart' remux, then VERIFY the output duration
+         (ffprobe) against the source; accept only when
+         out_duration >= 0.9 * src_duration;
+      2. on a truncated/failed copy, re-encode with
+         '-fflags +genpts -c:v libx264 -preset veryfast -crf 23
+          -c:a aac -b:a 128k -movflags +faststart' (verified the same way);
+      3. raw byte copy only when even the re-encode failed, so publication
+         never breaks.
     """
+    src_duration = ffprobe(src_mp4)["duration"] or 0
     try:
         p = subprocess.run(
             ["ffmpeg", "-y", "-loglevel", "error", "-i", src_mp4,
              "-c", "copy", "-movflags", "+faststart", target_mp4],
             capture_output=True, timeout=3600)
         if p.returncode == 0 and os.path.getsize(target_mp4) > 0:
-            return True
-        detail = (p.stderr or b"").decode("utf-8", "replace").strip()
-        log("faststart remux failed (rc=%s %s); publishing the raw file"
-            % (p.returncode, detail[-200:]))
+            out_duration = ffprobe(target_mp4)["duration"] or 0
+            if not src_duration or out_duration >= 0.9 * src_duration:
+                return True
+            log("faststart copy lost duration (%ss -> %ss); re-encoding"
+                % (round(src_duration, 3), round(out_duration, 3)))
+        else:
+            detail = (p.stderr or b"").decode("utf-8", "replace").strip()
+            log("faststart copy remux failed (rc=%s %s); re-encoding"
+                % (p.returncode, detail[-200:]))
     except (OSError, subprocess.SubprocessError) as exc:
-        log("faststart remux unavailable (%s); publishing the raw file" % exc)
+        log("faststart copy remux unavailable (%s); re-encoding" % exc)
+    try:
+        p = subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", src_mp4,
+             "-fflags", "+genpts", "-c:v", "libx264", "-preset", "veryfast",
+             "-crf", "23", "-c:a", "aac", "-b:a", "128k",
+             "-movflags", "+faststart", target_mp4],
+            capture_output=True, timeout=14400)
+        if p.returncode == 0 and os.path.getsize(target_mp4) > 0:
+            out_duration = ffprobe(target_mp4)["duration"] or 0
+            if not src_duration or out_duration >= 0.9 * src_duration:
+                return True
+            log("re-encode still truncated (%ss -> %ss); publishing the raw file"
+                % (round(src_duration, 3), round(out_duration, 3)))
+        else:
+            detail = (p.stderr or b"").decode("utf-8", "replace").strip()
+            log("re-encode failed (rc=%s %s); publishing the raw file"
+                % (p.returncode, detail[-200:]))
+    except (OSError, subprocess.SubprocessError) as exc:
+        log("re-encode unavailable (%s); publishing the raw file" % exc)
     shutil.copyfile(src_mp4, target_mp4)
     return False
 

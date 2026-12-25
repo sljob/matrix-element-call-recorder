@@ -161,7 +161,11 @@ const browser = await puppeteer.launch({
   ignoreDefaultArgs: ['--enable-automation'],
 
   executablePath:'/usr/bin/chromium', headless:false,
-  env:{...process.env, PULSE_SERVER:'unix:/tmp/pulse/native', DISPLAY:':99'},
+  // AUDIO_ROUTE_V1: pin Chromium to the recsink null sink so the remote
+  // participants' audio always lands in recsink.monitor, which the ffmpeg
+  // pulse input records (entrypoint.sh also runs pactl set-default-sink).
+  env:{...process.env, PULSE_SERVER:'unix:/tmp/pulse/native', DISPLAY:':99',
+       PULSE_SINK:'recsink', PULSE_SOURCE:'recsink.monitor'},
   args:['--unsafely-treat-insecure-origin-as-secure=http://127.0.0.1:8090,http://call:8080',
     '--allow-running-insecure-content','--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage',
     '--user-data-dir=/work/profile-spk','--autoplay-policy=no-user-gesture-required',
@@ -367,7 +371,13 @@ if (gotRemote && !__sigReceived) {
       : ['-thread_queue_size','1024','-f','pulse','-ac','2','-i',(process.env.PULSE_SRC || 'recsink.monitor')]),
     '-threads','0','-fps_mode','cfr','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-crf',(process.env.CRF || '28'),
     '-af','aresample=async=1:first_pts=0','-c:a','aac','-b:a','128k',
-    '-movflags','+frag_keyframe+empty_moov+default_base_moof','-fflags','+genpts',
+    // NO_FRAGMENTED_MP4_V1: stopAll() sends 'q' to ffmpeg.stdin and waits for
+    // its exit, so ffmpeg finalizes a clean, unified moov atom covering the
+    // whole call. The old fragmented-capture movflags (moof chunks, no moov)
+    // made the publisher's '-c copy' remux truncate at the first 250-frame
+    // fragment: a 118.15s and a 71.95s recording both came out
+    // 16.704000s (250 frames / 15 fps).
+    '-fflags','+genpts',
     '-y',outFile
   ], {stdio:['pipe','ignore','pipe']});
 
