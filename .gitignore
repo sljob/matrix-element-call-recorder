@@ -1,5 +1,6 @@
 # Real configuration and credentials (keep local)
 answers.conf
+TZ_LOCAL.md
 .env
 .env.*
 !*.example
@@ -30,3 +31,4 @@ __pycache__/
 Thumbs.db
 *.swp
 *.swo
+.clinerules/

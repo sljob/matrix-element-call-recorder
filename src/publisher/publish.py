@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "/out")
 PUBLIC_DIR = os.environ.get("PUBLIC_DIR", "/public")
@@ -225,6 +226,31 @@ def publish(mp4):
     log("published %s (%ss, %s bytes, audio=%s video=%s)"
         % (base, meta.get("duration"), os.path.getsize(web),
            "audio" in probed["types"], "video" in probed["types"]))
+
+    # Zero-copy export to Nextcloud (write to host-mounted Nextcloud dir,
+    # atomic .part -> .mp4 rename, www-data ownership, .scan-trigger file).
+    if os.environ.get("NEXTCLOUD_EXPORT_ENABLED", "") == "true":
+        target_dir = os.environ.get(
+            "NEXTCLOUD_RECORDINGS_PATH",
+            "/srv/nextcloud/data/recordings-publisher/files/Webinars",
+        )
+        try:
+            os.makedirs(target_dir, exist_ok=True)
+            target_path = os.path.join(target_dir, base + ".mp4")
+            tmp_path = target_path + ".part"
+            shutil.copy2(web, tmp_path)
+            os.chmod(tmp_path, 0o664)
+            try:
+                uid = int(os.environ.get("NEXTCLOUD_UID", "33"))
+                gid = int(os.environ.get("NEXTCLOUD_GID", "33"))
+                os.chown(tmp_path, uid, gid)
+            except (ValueError, PermissionError):
+                pass
+            os.replace(tmp_path, target_path)
+            Path(target_path + ".scan-trigger").touch(exist_ok=True)
+        except OSError as exc:
+            log("Nextcloud export skipped (%s)" % exc)
+
     rebuild_page()
     return True
 

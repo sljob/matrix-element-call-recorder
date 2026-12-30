@@ -1,0 +1,77 @@
+# Companion stack answers: Nextcloud + ONLYOFFICE + Authentik + firewall +
+# Matrix bootstrap admin + webinar retention.
+#
+# Copy to a 0600 file and pass it as the first argument to every script:
+#   install -m 600 answers-companions.example /root/answers-companions.conf
+#   install -m 600 answers-companions.example /opt/authentik/answers-companions.conf
+#   bash install-nextcloud.sh            /root/answers-companions.conf
+#
+# Rules: KEY=VALUE or a comment (#). ${VAR} expands from keys defined earlier.
+# Secrets (passwords) stay ONLY in this file, mode 0600; they are never echoed.
+
+# ------------------------------------------------------------------ shared --
+# Base domain of the deployment; every subdomain below is ${BASE_DOMAIN}-based.
+BASE_DOMAIN=example.com
+# LAN/WAN IP of the server (RFC 5737 test address in this template).
+SERVER_IP=203.0.113.10
+
+# Docker network and PostgreSQL container shared with the main Matrix stack.
+# The main installer pins these names via container_name in compose.json.
+SHARED_NETWORK=element_default
+POSTGRES_CONTAINER=element-postgres-1
+
+# ---------------------------------------------------------------- nextcloud --
+NC_DOMAIN=cloud.example.com
+NC_DIR=/opt/nextcloud
+NC_DATA_DIR=/srv/nextcloud/data
+# Bound to localhost only; Traefik proxies the public HTTPS route.
+NC_HTTP_BIND=127.0.0.1:8081
+# REQUIRED: strong password of the PostgreSQL role "nextcloud".
+NC_PG_PASSWORD=
+# REQUIRED: strong password of the Nextcloud administrator.
+NC_ADMIN_USER=ncadmin
+NC_ADMIN_PASSWORD=
+
+# ---------------------------------------------------------------- onlyoffice --
+ONLYOFFICE_ENABLED=false
+ONLYOFFICE_DOMAIN=office.example.com
+ONLYOFFICE_HTTP_BIND=127.0.0.1:8082
+# Leave empty to generate a random 64-hex JWT secret on first install
+# (stored 0600 in /opt/nextcloud/.env).
+ONLYOFFICE_JWT_SECRET=
+
+# ---------------------------------------------------------------- authentik --
+AUTHENTIK_DIR=/opt/authentik
+AUTHENTIK_DOMAIN=auth.example.com
+# Local bind addresses only; Traefik proxies the public HTTPS route.
+AUTHENTIK_HTTP_BIND=127.0.0.1:19000
+AUTHENTIK_HTTPS_BIND=127.0.0.1:19443
+# Pinned stable release of ghcr.io/goauthentik/server.
+AUTHENTIK_VERSION=2025.10
+# REQUIRED: strong password of the PostgreSQL role "authentik".
+AUTHENTIK_PG_PASSWORD=
+
+# ------------------------------------------------------- matrix bootstrap --
+# Container and server_name of the already installed Synapse.
+SYNAPSE_CONTAINER=element-synapse-1
+MATRIX_SERVER_NAME=matrix.example.com
+# REQUIRED: localpart and password of the first Synapse administrator.
+MATRIX_ADMIN_USER=admin
+MATRIX_ADMIN_PASSWORD=
+
+# ---------------------------------------------------------------- firewall --
+# Administrative sources allowed to reach SSH and admin TCP ports.
+# RFC 5737 test subnet in this template; use your real admin ranges locally.
+ALLOW_IPS=203.0.113.0/24
+SSH_PORT=22
+# Comma-separated administrative TCP ports restricted to ALLOW_IPS.
+ADMIN_TCP=9090,9443
+
+# ---------------------------------------------------------------- retention --
+# Host directory of the recordings-publisher Nextcloud user (Zero-Copy export
+# target of the main stack: NEXTCLOUD_EXPORT_ENABLED=true).
+RECORDINGS_USER=recordings-publisher
+RECORDINGS_FOLDER=Webinars
+RETENTION_DAYS=90
+# Nextcloud app container used for occ files:scan; empty = auto-detect.
+NEXTCLOUD_CONTAINER=

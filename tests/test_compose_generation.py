@@ -258,3 +258,41 @@ def test_deploy_stages_ca_crt_into_every_build_context_needing_it(
     build_cmds = [cmd for cmd in commands
                   if cmd[:2] == ["docker", "compose"] and "build" in cmd]
     assert build_cmds, "deploy() never invoked docker compose build"
+
+
+# --------------------------------------------------------------------------
+# Nextcloud zero-copy export: when NEXTCLOUD_EXPORT_ENABLED=true the publisher
+# container must mount the host recordings directory and carry the NEXTCLOUD_*
+# env vars; when disabled nothing Nextcloud-related leaks into compose.
+# --------------------------------------------------------------------------
+
+def test_publisher_gets_nextcloud_env_and_bind_mount(install_engine, tmp_path):
+    a = make_answers(install_engine, **{
+        "NEXTCLOUD_EXPORT_ENABLED": "true",
+        "NEXTCLOUD_RECORDINGS_PATH": "/srv/nextcloud/data/recordings-publisher/files/Webinars",
+        "NEXTCLOUD_UID": "33",
+        "NEXTCLOUD_GID": "33",
+    })
+    compose = build_compose(install_engine, tmp_path, a)
+    pub = compose["services"]["publisher"]
+    env = pub.get("environment", {})
+    assert env.get("NEXTCLOUD_EXPORT_ENABLED") == "true"
+    assert env.get("NEXTCLOUD_UID") == "33"
+    assert env.get("NEXTCLOUD_GID") == "33"
+    # The recordings path env var is present and non‑empty.
+    assert "NEXTCLOUD_RECORDINGS_PATH" in env
+    # A bind‑mount volume referencing the recordings path exists.
+    volumes = pub.get("volumes", [])
+    assert any("recordings-publisher" in v for v in volumes)
+
+
+def test_publisher_without_nextcloud_export_has_no_nextcloud_env(install_engine, tmp_path):
+    a = make_answers(install_engine)
+    compose = build_compose(install_engine, tmp_path, a)
+    pub = compose["services"]["publisher"]
+    env = pub.get("environment", {})
+    assert "NEXTCLOUD_EXPORT_ENABLED" not in env
+    assert not any(k.startswith("NEXTCLOUD") for k in env)
+    volumes = pub.get("volumes", [])
+    assert not any("NEXTCLOUD" in v for v in volumes)
+

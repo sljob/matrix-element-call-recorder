@@ -402,6 +402,14 @@ SCHEMA = {
     "LIVEKIT_SECRET": "LiveKit secret (empty = generate)",
     # optional addon
     "STAFF_DIRECTORY_ENABLED": "true|false - staff directory",
+    # Nextcloud zero-copy recording export
+    "NEXTCLOUD_EXPORT_ENABLED": "true|false - write recordings directly to Nextcloud",
+    "NEXTCLOUD_RECORDINGS_PATH": "host path to recordings-publisher files (e.g. /srv/nextcloud/data/recordings-publisher/files/Webinars)",
+    "NEXTCLOUD_CONTAINER_NAME": "Nextcloud app container name for occ files:scan",
+    "NEXTCLOUD_SCAN_TRIGGER_PATH": "host path for .scan-trigger files (default: NEXTCLOUD_RECORDINGS_PATH/..)",
+    "NEXTCLOUD_RETENTION_DAYS": "retention days for webinar recordings (default 90)",
+    "NEXTCLOUD_UID": "UID of Nextcloud www-data user inside container (default 33)",
+    "NEXTCLOUD_GID": "GID of Nextcloud www-data user inside container (default 33)",
 }
 
 DEFAULTS = {
@@ -424,5 +432,12 @@ DEFAULTS = {
     "POSTGRES_DB": "synapse",
     "ADMIN_USER": "admin",
     "RECORDER_USER": "recorder",
+    "NEXTCLOUD_EXPORT_ENABLED": "false",
+    "NEXTCLOUD_RECORDINGS_PATH": "/srv/nextcloud/data/recordings-publisher/files/Webinars",
+    "NEXTCLOUD_CONTAINER_NAME": "",
+    "NEXTCLOUD_SCAN_TRIGGER_PATH": "",
+    "NEXTCLOUD_RETENTION_DAYS": "90",
+    "NEXTCLOUD_UID": "33",
+    "NEXTCLOUD_GID": "33",
 }
 
