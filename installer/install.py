@@ -70,6 +70,14 @@ SOFT_MIGRATION_KEYS = (
     "RECORDINGS_LOCALE_DIR",
     "PORTAL_COOKIE_SECURE",
     "RECORDINGS_LOCALE",
+    # Nextcloud zero-copy recording export (soft migration, defaults are safe):
+    "NEXTCLOUD_EXPORT_ENABLED",
+    "NEXTCLOUD_RECORDINGS_PATH",
+    "NEXTCLOUD_CONTAINER_NAME",
+    "NEXTCLOUD_SCAN_TRIGGER_PATH",
+    "NEXTCLOUD_RETENTION_DAYS",
+    "NEXTCLOUD_UID",
+    "NEXTCLOUD_GID",
     # SOURCE_COMMIT (the published sources revision) is updated by the release
     # workflow on an existing installation; that is an update, not a config
     # change, and must not trip "config fingerprint mismatch".
@@ -828,6 +836,10 @@ def build_compose(root, a, domain, worker_count, ports, bot_accounts, internal):
     s = {}
 
     s["postgres"] = service(a.raw("POSTGRES_IMAGE"),
+        # Pinned container name: the companion scripts (addons/nextcloud-authentik)
+        # address this PostgreSQL instance directly, independent of INSTALL_DIR
+        # (a compose project prefix would otherwise rename the container).
+        container_name="element-postgres-1",
         environment={"POSTGRES_USER": a.raw("POSTGRES_USER"),
                      # The password travels through a 0600 secret file,
                      # never env: an empty POSTGRES_PASSWORD env made the
@@ -840,6 +852,9 @@ def build_compose(root, a, domain, worker_count, ports, bot_accounts, internal):
                  vol("config/secrets", "/run/secrets", True)])
 
     s["synapse"] = service(a.raw("SYNAPSE_IMAGE"),
+        # Pinned container name: the companion bootstrap-matrix-admin.sh
+        # script and maintenance tooling address Synapse by this stable name.
+        container_name="element-synapse-1",
         environment={"SYNAPSE_SERVER_NAME": domain,
                      "SYNAPSE_REPORT_STATS": "no", "UID": "991", "GID": "991"},
         volumes=[vol("data/synapse", "/data")],
@@ -957,6 +972,19 @@ def build_compose(root, a, domain, worker_count, ports, bot_accounts, internal):
         },
         volumes=[vol("out", "/out", True), vol("public", "/public")])
 
+    # Zero-copy Nextcloud export: bind-mount the Nextcloud recordings directory
+    # into the publisher so it can write .part -> .mp4 atomically straight
+    # into the host tree that Nextcloud itself serves (no WebDAV/HTTP upload).
+    if a.b("NEXTCLOUD_EXPORT_ENABLED"):
+        nc_path = str(Path(a.s("NEXTCLOUD_RECORDINGS_PATH")).resolve())
+        s["publisher"]["environment"].update({
+            "NEXTCLOUD_EXPORT_ENABLED": "true",
+            "NEXTCLOUD_RECORDINGS_PATH": nc_path,
+            "NEXTCLOUD_UID": a.s("NEXTCLOUD_UID", "33"),
+            "NEXTCLOUD_GID": a.s("NEXTCLOUD_GID", "33"),
+        })
+        s["publisher"]["volumes"].append(f"{nc_path}:{nc_path}")
+
     s["recordings"] = service("element-recordings",
         build={"context": str(root / "src/recordings-auth")},
         environment={
@@ -982,6 +1010,9 @@ def build_compose(root, a, domain, worker_count, ports, bot_accounts, internal):
                  vol("config/static-nginx.conf", "/etc/nginx/conf.d/default.conf", True)])
     s["admin"] = service(a.raw("ADMIN_IMAGE"))
     s["traefik"] = service(a.raw("TRAEFIK_IMAGE"),
+        # Pinned container name: the companion scripts and firewall helper
+        # reference Traefik by this stable name.
+        container_name="element-traefik-1",
         command=["--configFile=/config/traefik.json"],
         ports=["80:80", "443:443", "8448:8448", "5350:5350"],
         volumes=[vol("config", "/config", True), vol("certs", "/certs", True)])
@@ -1254,6 +1285,85 @@ def deploy(root, a, domain, worker_count, ports, certs, prepared_tls):
     jwrite(compose_file, compose)
     dc = ["docker", "compose", "-f", str(compose_file)]
     run(dc + ["config", "--quiet"])
+
+    # Host-side Nextcloud recordings directory (zero-copy export target).
+    if a.b("NEXTCLOUD_EXPORT_ENABLED"):
+        docker_bin = shutil.which("docker")
+        nc_path = Path(a.s("NEXTCLOUD_RECORDINGS_PATH")).resolve()
+        nc_uid = int(a.s("NEXTCLOUD_UID", "33"))
+        nc_gid = int(a.s("NEXTCLOUD_GID", "33"))
+        nc_container = a.s("NEXTCLOUD_CONTAINER_NAME") or "nextcloud-app"
+        nc_retention = int(a.i("NEXTCLOUD_RETENTION_DAYS", 90))
+
+        # Create the host directory with ownership/permissions for the container.
+        nc_path.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chown(nc_path, nc_uid, nc_gid)
+        except PermissionError:
+            pass
+        os.chmod(nc_path, 0o775)
+
+        # Scan path unit: watch the Webinars folder for new recordings.
+        scan_path_unit = f"""[Unit]
+Description=Rescan Nextcloud webinar recordings after upload
+After=docker.service
+Requires=docker.service
+
+[Path]
+PathChanged={nc_path}
+Unit=nextcloud-recordings-scan.service
+
+[Install]
+WantedBy=multi-user.target
+"""
+        write("/etc/systemd/system/nextcloud-recordings-scan.path",
+              scan_path_unit, 0o644)
+
+        # Service that runs occ files:scan inside the Nextcloud container.
+        scan_service = f"""[Unit]
+Description=Run occ files:scan on the Nextcloud container for Webinars
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart={docker_bin} exec -u www-data {nc_container} php occ files:scan --path="/recordings-publisher/files/Webinars"
+
+[Install]
+WantedBy=multi-user.target
+"""
+        write("/etc/systemd/system/nextcloud-recordings-scan.service",
+              scan_service, 0o644)
+
+        # Cleanup timer: delete files older than NEXTCLOUD_RETENTION_DAYS days.
+        cleanup_service = f"""[Unit]
+Description=Delete Nextcloud webinar recordings older than {nc_retention} days
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'find {nc_path} -type f -mtime +{nc_retention} -print -delete && {docker_bin} exec -u www-data {nc_container} php occ files:scan --path="/recordings-publisher/files/Webinars"'
+"""
+        write("/etc/systemd/system/nextcloud-recordings-cleanup.service",
+              cleanup_service, 0o644)
+
+        cleanup_timer = f"""[Unit]
+Description=Daily cleanup of Nextcloud webinar recordings older than {nc_retention} days
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+        write("/etc/systemd/system/nextcloud-recordings-cleanup.timer",
+              cleanup_timer, 0o644)
+
+        run(["systemctl", "daemon-reload"])
+        run(["systemctl", "enable", "--now", "nextcloud-recordings-scan.path"])
+        run(["systemctl", "enable", "--now", "nextcloud-recordings-cleanup.timer"])
 
     official = [name for name in compose["services"]
                 if name not in ("recorder", "controller", "publisher", "recordings")

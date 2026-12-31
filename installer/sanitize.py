@@ -21,7 +21,7 @@ import subprocess
 from shell import say, die
 
 INCLUDE_DIRS = ("installer", "src", "config", "element-module", "locales",
-                "tools", "tests", ".github", ".clinerules")
+                "tools", "tests", "addons/nextcloud-authentik", ".github", ".clinerules")
 INCLUDE_FILES = ("install.sh", "answers.example", "VERSION", "LICENSE", "README.md",
                  "README.ru.md", "CONTRIBUTING.md", "SECURITY.md", "CODE_OF_CONDUCT.md",
                  "GITHUB_PATHS.txt", "VALIDATION.txt", ".gitignore", ".gitattributes")
@@ -33,9 +33,17 @@ TEXT_SUFFIXES = ('.py', '.sh', '.md', '.txt', '.json', '.js', '.example', '.yml'
 
 # Personal data -> sample. Extended as needed.
 SUBSTITUTIONS = (
-    (r'\b192\.0\.2\.\d+\b', '192.0.2.10'),
-    (r'\b10\.\d+\.\d+\.\d+\b', '10.0.0.10'),
-    (r'\b172\.(1[6-9]|2\d|3[01])\.\d+\.\d+\b', '172.21.0.1'),
+    # Private IPv4 ranges (RFC 1918) -> RFC 5737 documentation addresses
+    (r'\b192\.168\.\d+\.\d+\b', '203.0.113.10'),
+    (r'\b10\.\d+\.\d+\.\d+\b', '203.0.113.11'),
+    (r'\b172\.(1[6-9]|2\d|3[01])\.\d+\.\d+\b', '203.0.113.12'),
+    # Emails -> generic example.com address
+    (r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b', 'admin@example.com'),
+    # Any bare domain-like word that is NOT a known safe domain -> example.com
+    # (negative lookahead prevents matching example.com, docker.io, ghcr.io, etc.)
+    (r'\b(?!example\.com\b|docker\.io\b|ghcr\.io\b|github\.com\b|'
+     r'matrix\.org\b|element\.io\b|traefik\.io\b|livekit\.io\b)'
+     r'[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b', 'example.com'),
 )
 
 LEAK_PATTERNS = (

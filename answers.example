@@ -60,3 +60,20 @@ ELEMENT_MODULE_LEGACY=false
 # Optional staff directory: true = install after main stack readiness; false = skip.
 # Requires systemd >=250; administrative access token is prompted, never stored here.
 STAFF_DIRECTORY_ENABLED=false
+
+# --- Nextcloud zero-copy recording export ------------------------------------
+# Set to "true" to write finished recordings directly into the host tree that
+# Nextcloud serves (atomic .part -> .mp4, www-data ownership, no WebDAV).
+#NEXTCLOUD_EXPORT_ENABLED=false
+# Directory on the host (and inside Nextcloud) where recordings land;
+# example: /srv/nextcloud/data/recordings-publisher/files/Webinars
+#NEXTCLOUD_RECORDINGS_PATH=/srv/nextcloud/data/recordings-publisher/files/Webinars
+# Nextcloud container name for occ files:scan (addons/nextcloud-authentik).
+#NEXTCLOUD_CONTAINER_NAME=element-nextcloud-1
+# Host path for .scan-trigger files (default: NEXTCLOUD_RECORDINGS_PATH parent).
+#NEXTCLOUD_SCAN_TRIGGER_PATH=/srv/nextcloud/data/recordings-publisher/files/Webinars
+# File-ownership applied by the publisher (Nextcloud www-data).
+#NEXTCLOUD_UID=33
+#NEXTCLOUD_GID=33
+# Auto-remove recordings older than N days (then occ files:scan). 0 = disabled.
+#NEXTCLOUD_RETENTION_DAYS=90
