@@ -60,6 +60,11 @@ if ! docker network inspect "$SHARED_NETWORK" --format '{{range $c, $i := .Conta
 fi
 
 install -d -m 0750 "$NC_DIR" "$NC_DATA_DIR"
+# The nextcloud:31-apache container runs as www-data (UID/GID 33) and dies on
+# the first start with "Cannot create or write into the data directory
+# /var/www/html/data" when the bind-mounted host directory stays root-owned.
+chown -R 33:33 "${NC_DATA_DIR}"
+chmod 0770 "${NC_DATA_DIR}"
 cd "$NC_DIR"
 umask 077
 
@@ -191,12 +196,21 @@ if [[ "$ONLYOFFICE_ENABLED" == true ]]; then
     docker compose --profile onlyoffice up -d onlyoffice
 fi
 
+# Wait for the first-run installer to finish before any occ config change:
+# php occ status must report the instance as installed (up to 120 seconds).
+nextcloud_ready=false
 for i in $(seq 1 60); do
-    docker compose exec -T app php occ status >/dev/null 2>&1 && break
+    if docker exec -u www-data nextcloud-app-1 php occ status 2>/dev/null \
+            | grep -q 'installed: *true'; then
+        nextcloud_ready=true
+        break
+    fi
     sleep 2
 done
-docker compose exec -T app php occ status >/dev/null || {
-    echo "Nextcloud did not become ready; see: docker compose logs app" >&2; exit 1;
+[[ "$nextcloud_ready" == true ]] || {
+    echo "Nextcloud did not report installed: true within 120 seconds;" \
+         "see: docker compose logs app" >&2
+    exit 1
 }
 
 docker compose exec -T app php occ config:system:set trusted_proxies 0 --value=127.0.0.1 >/dev/null
