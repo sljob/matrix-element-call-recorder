@@ -22,16 +22,16 @@ ANSWERS_FILE="${1:-/root/answers-companions.conf}"
 load_answers "$ANSWERS_FILE"
 
 require_keys NC_DOMAIN NC_PG_PASSWORD NC_ADMIN_PASSWORD \
-    NC_DATA_DIR NC_HTTP_BIND BASE_DOMAIN SERVER_IP POSTGRES_CONTAINER \
-    SHARED_NETWORK
+    BASE_DOMAIN SERVER_IP POSTGRES_CONTAINER
 
 NC_DIR="${NC_DIR:-/opt/nextcloud}"
 NC_DATA_DIR="${NC_DATA_DIR:-/srv/nextcloud/data}"
 NC_HTTP_BIND="${NC_HTTP_BIND:-127.0.0.1:8081}"
 NC_ADMIN_USER="${NC_ADMIN_USER:-ncadmin}"
+SHARED_NETWORK="${SHARED_NETWORK:-element_default}"
 ONLYOFFICE_ENABLED="${ONLYOFFICE_ENABLED:-false}"
 ONLYOFFICE_DOMAIN="${ONLYOFFICE_DOMAIN:-office.example.com}"
-ONLYOFFICE_HTTP_BIND="${ONLYOFFICE_HTTP_BIND:-127.0.0.1:8082}"
+ONLYOFFICE_HTTP_BIND="${ONLYOFFICE_HTTP_BIND:-127.0.0.1:18081}"
 ONLYOFFICE_JWT_SECRET="${ONLYOFFICE_JWT_SECRET:-}"
 NC_PG_HOST="${NC_PG_HOST:-postgres}"
 NC_PG_DB="${NC_PG_DB:-nextcloud}"
@@ -68,41 +68,78 @@ if [[ "$ONLYOFFICE_ENABLED" == true && -z "$ONLYOFFICE_JWT_SECRET" ]]; then
     ONLYOFFICE_JWT_SECRET="$(openssl rand -hex 32)"
 fi
 
-cat > .env <<EOF
-NC_DOMAIN=$NC_DOMAIN
-NC_DATA_DIR=$NC_DATA_DIR
-NC_HTTP_BIND=$NC_HTTP_BIND
-NC_PG_HOST=$NC_PG_HOST
-NC_PG_DB=$NC_PG_DB
-NC_PG_USER=$NC_PG_USER
-NC_ADMIN_USER=$NC_ADMIN_USER
-NC_DATA_DIR=$NC_DATA_DIR
-ONLYOFFICE_DOMAIN=$ONLYOFFICE_DOMAIN
-ONLYOFFICE_ENABLED=$ONLYOFFICE_ENABLED
-ONLYOFFICE_JWT_SECRET=$ONLYOFFICE_JWT_SECRET
-EOF
+# Every variable referenced by compose.yml must exist in .env, otherwise
+# Compose resolves it to an empty string or picks up a leftover shell value.
+# printf keeps passwords with $, quotes or backslashes byte-exact.
+{
+    printf 'NC_DOMAIN=%s\n' "$NC_DOMAIN"
+    printf 'NC_DATA_DIR=%s\n' "$NC_DATA_DIR"
+    printf 'NC_HTTP_BIND=%s\n' "$NC_HTTP_BIND"
+    printf 'SHARED_NETWORK=%s\n' "$SHARED_NETWORK"
+    printf 'NC_PG_HOST=%s\n' "$NC_PG_HOST"
+    printf 'NC_PG_DB=%s\n' "$NC_PG_DB"
+    printf 'NC_PG_USER=%s\n' "$NC_PG_USER"
+    printf 'NC_PG_PASSWORD=%s\n' "$NC_PG_PASSWORD"
+    printf 'NC_ADMIN_USER=%s\n' "$NC_ADMIN_USER"
+    printf 'NC_ADMIN_PASSWORD=%s\n' "$NC_ADMIN_PASSWORD"
+    printf 'ONLYOFFICE_ENABLED=%s\n' "$ONLYOFFICE_ENABLED"
+    printf 'ONLYOFFICE_DOMAIN=%s\n' "$ONLYOFFICE_DOMAIN"
+    printf 'ONLYOFFICE_HTTP_BIND=%s\n' "$ONLYOFFICE_HTTP_BIND"
+    printf 'ONLYOFFICE_JWT_SECRET=%s\n' "$ONLYOFFICE_JWT_SECRET"
+} > .env
 chmod 600 .env
 
-# Idempotent PostgreSQL role/database creation inside the shared container.
-if ! docker exec "$POSTGRES_CONTAINER" sh -c \
-        "PGPASSWORD=\"\$$POSTGRES_PASSWORD\" psql -U synapse -d postgres -tAc \"SELECT 1 FROM pg_roles WHERE rolname='$NC_PG_USER'\"" 2>/dev/null \
-        | grep -qx 1; then
-    PGPASSWORD="$NC_PG_PASSWORD" docker exec "$POSTGRES_CONTAINER" sh -c \
-        "PGPASSWORD=\"\$$POSTGRES_PASSWORD\" psql -U synapse -d postgres -c \"CREATE ROLE $NC_PG_USER LOGIN PASSWORD '\$PGPASSWORD';\""
+# --- superuser access to the shared PostgreSQL ---------------------------
+# The password of the PostgreSQL "synapse" superuser lives in the 0600 secret
+# file created by the main installer (host:
+# /opt/element-stack/config/secrets/postgres.password, bind-mounted into the
+# container at /run/secrets/postgres.password); the legacy fallback is the
+# POSTGRES_PASSWORD environment of the container (docker inspect). The
+# password never appears in argv: SQL that carries secrets arrives on stdin.
+psql_super() {
+    docker exec -i "$POSTGRES_CONTAINER" sh -c '
+        set -eu
+        if [ -r /run/secrets/postgres.password ]; then
+            PGPASSWORD="$(cat /run/secrets/postgres.password)"
+        elif [ -n "${POSTGRES_PASSWORD:-}" ]; then
+            PGPASSWORD="$POSTGRES_PASSWORD"
+        else
+            echo "PostgreSQL superuser password not found: expected" \
+                 "/run/secrets/postgres.password (host:" \
+                 "/opt/element-stack/config/secrets/postgres.password) or" \
+                 "POSTGRES_PASSWORD in the container environment." >&2
+            exit 1
+        fi
+        exec psql -U synapse -d postgres "$@"
+    ' psql-super "$@"
+}
+
+# Single-quoted SQL string literal (a literal quote is escaped as '').
+sql_quote() {
+    local value="$1"
+    printf "'%s'" "${value//\'/\'\'}"
+}
+
+# Idempotent role/database creation inside the shared container.
+if ! psql_super -tAc "SELECT 1 FROM pg_roles WHERE rolname='$NC_PG_USER'" 2>/dev/null | grep -qx 1; then
+    psql_super -v ON_ERROR_STOP=1 <<SQL
+CREATE ROLE "$NC_PG_USER" LOGIN PASSWORD $(sql_quote "$NC_PG_PASSWORD");
+SQL
 fi
-if ! docker exec "$POSTGRES_CONTAINER" sh -c \
-        "PGPASSWORD=\"\$$POSTGRES_PASSWORD\" psql -U synapse -d postgres -tAc \"SELECT 1 FROM pg_database WHERE datname='$NC_PG_DB'\"" 2>/dev/null \
-        | grep -qx 1; then
-    PGPASSWORD="$NC_PG_PASSWORD" docker exec "$POSTGRES_CONTAINER" sh -c \
-        "PGPASSWORD=\"\$$POSTGRES_PASSWORD\" psql -U synapse -d postgres -c \"CREATE DATABASE $NC_PG_DB OWNER $NC_PG_USER;\""
+if ! psql_super -tAc "SELECT 1 FROM pg_database WHERE datname='$NC_PG_DB'" 2>/dev/null | grep -qx 1; then
+    psql_super -v ON_ERROR_STOP=1 <<SQL
+CREATE DATABASE "$NC_PG_DB" OWNER "$NC_PG_USER";
+SQL
 fi
-PGPASSWORD="$NC_PG_PASSWORD" docker exec "$POSTGRES_CONTAINER" sh -c \
-    "psql -U synapse -d postgres -c \"GRANT CONNECT ON DATABASE $NC_PG_DB TO $NC_PG_USER;\"" 2>/dev/null || true
+psql_super -c "GRANT CONNECT ON DATABASE \"$NC_PG_DB\" TO \"$NC_PG_USER\";" >/dev/null 2>&1 || true
 
 cat > compose.yml <<'EOF'
 services:
   app:
     image: nextcloud:31-apache
+    # Pinned container names: the Traefik routes registered by this script and
+    # the cleanup helpers address the containers by these stable names.
+    container_name: nextcloud-app-1
     restart: unless-stopped
     environment:
       POSTGRES_HOST: ${NC_PG_HOST}
@@ -114,24 +151,35 @@ services:
       NEXTCLOUD_TRUSTED_DOMAINS: ${NC_DOMAIN}
       NEXTCLOUD_DATA_DIR: /var/www/html/data
       NEXTCLOUD_DEFAULT_QUOTA: 1G
-    ports: ["${NC_HTTP_BIND}:80"]
+    ports:
+      - "${NC_HTTP_BIND}:80"
     volumes:
       - nextcloud:/var/www/html
       - ${NC_DATA_DIR}:/var/www/html/data
-    networks: [nextcloud, ${SHARED_NETWORK}]
+    networks:
+      - nextcloud
+      - shared
   onlyoffice:
     image: onlyoffice/documentserver:latest
+    container_name: nextcloud-onlyoffice-1
     restart: unless-stopped
-    profiles: [onlyoffice]
+    profiles:
+      - onlyoffice
     environment:
       JWT_ENABLED: "true"
       JWT_SECRET: ${ONLYOFFICE_JWT_SECRET}
-    ports: ["${ONLYOFFICE_HTTP_BIND}:80"]
-    networks: [nextcloud, ${SHARED_NETWORK}]
-    restart: unless-stopped
+    ports:
+      - "${ONLYOFFICE_HTTP_BIND}:80"
+    networks:
+      - nextcloud
+      - shared
 networks:
   nextcloud:
-  ${SHARED_NETWORK}:
+  # The external network is referenced through a stable local key: Compose
+  # interpolates values, not mapping keys, so `${SHARED_NETWORK}:` used as a
+  # key would stay literal and break the external network lookup.
+  shared:
+    name: ${SHARED_NETWORK}
     external: true
 volumes:
   nextcloud:
@@ -164,50 +212,65 @@ if [[ "$ONLYOFFICE_ENABLED" == true ]]; then
     docker compose exec -T app php occ config:system:set onlyoffice Secret --value="$ONLYOFFICE_JWT_SECRET" >/dev/null
 fi
 
-# Authoritative Traefik dynamic fragment for cloud.example.com (+ ONLYOFFICE).
-# This file belongs to the main Traefik config directory and is watched there;
-# it is intentionally NOT auto-mounted into this compose project so the main
-# stack keeps full control of Traefik.
-TRAEFIK_FRAGMENT="${NC_DIR}/traefik-companions.yml"
-cat > "$TRAEFIK_FRAGMENT" <<EOF
-# Nextcloud + ONLYOFFICE Traefik dynamic routes (companion of matrix stack)
-# Place this file next to the main dynamic.yml (e.g. /opt/element-stack/config/)
-# and ensure the Traefik providers.file watch directory includes it.
-http:
-  routers:
-    cloud-router:
-      rule: "Host(\`${NC_DOMAIN}\`)"
-      entryPoints: [websecure]
-      tls:
-        certResolver: letsencrypt
-      service: cloud-svc
-  services:
-    cloud-svc:
-      loadBalancer:
-        servers:
-          - url: "http://app:80"
-EOF
+# --- Traefik public routes ------------------------------------------------
+# The main stack owns Traefik and watches its file-provider config
+# /opt/element-stack/config/dynamic.yml (a JSON document). Register the
+# companion routers right there: no extra fragment, no Traefik restart, and
+# the update is idempotent (the same router/service keys always receive the
+# same values, so a re-run changes nothing).
+TRAEFIK_DYNAMIC="${TRAEFIK_DYNAMIC:-/opt/element-stack/config/dynamic.yml}"
+command -v python3 >/dev/null || {
+    echo 'python3 is required to register the Traefik routes.' >&2; exit 1; }
+[[ -f "$TRAEFIK_DYNAMIC" ]] || {
+    echo "Traefik dynamic config not found: $TRAEFIK_DYNAMIC" >&2
+    echo 'Install the main Matrix stack first (installer/install.py --install).' >&2
+    exit 1
+}
 
+traefik_register_route() {
+    # traefik_register_route <router> <host> <service> <backend-url>
+    python3 - "$TRAEFIK_DYNAMIC" "$1" "$2" "$3" "$4" <<'PY'
+import json
+import os
+import sys
+
+path, router, host, service, url = sys.argv[1:6]
+try:
+    with open(path, encoding="utf-8") as fh:
+        config = json.load(fh)
+except (OSError, ValueError) as exc:
+    raise SystemExit("cannot read the Traefik dynamic config %s: %s" % (path, exc))
+http = config.setdefault("http", {})
+http.setdefault("routers", {})[router] = {
+    "rule": "Host(`%s`)" % host,
+    "entryPoints": ["secure"],
+    "tls": {},
+    "service": service,
+}
+http.setdefault("services", {})[service] = {
+    "loadBalancer": {"servers": [{"url": url}]}
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
+    json.dump(config, fh, ensure_ascii=False, indent=2)
+    fh.write("\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, path)
+PY
+}
+
+traefik_register_route nextcloud "$NC_DOMAIN" nextcloud "http://nextcloud-app-1:80"
 if [[ "$ONLYOFFICE_ENABLED" == true ]]; then
-cat >> "$TRAEFIK_FRAGMENT" <<EOF
-http:
-  routers:
-    onlyoffice-router:
-      rule: "Host(\`${ONLYOFFICE_DOMAIN}\`)"
-      entryPoints: [websecure]
-      tls:
-        certResolver: letsencrypt
-      service: onlyoffice-svc
-  services:
-    onlyoffice-svc:
-      loadBalancer:
-        servers:
-          - url: "http://app:80"
-EOF
+    traefik_register_route onlyoffice "$ONLYOFFICE_DOMAIN" onlyoffice \
+        "http://nextcloud-onlyoffice-1:80"
 fi
 
 echo "Nextcloud is listening on ${NC_HTTP_BIND}."
-echo "Public route must be added to Traefik: see $TRAEFIK_FRAGMENT."
+echo "Traefik routes registered in $TRAEFIK_DYNAMIC:"
+echo "  https://$NC_DOMAIN -> http://nextcloud-app-1:80"
+if [[ "$ONLYOFFICE_ENABLED" == true ]]; then
+    echo "  https://$ONLYOFFICE_DOMAIN -> http://nextcloud-onlyoffice-1:80"
+fi
 echo "Create the 'recordings-publisher' user and the Webinars folder manually,"
 echo "or run bootstrap helpers from this directory after OIDC is configured."
 echo "Cleanup: ./cleanup-webinar-recordings.sh $ANSWERS_FILE"

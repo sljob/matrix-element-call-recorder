@@ -35,7 +35,7 @@ NC_ADMIN_PASSWORD=
 # ---------------------------------------------------------------- onlyoffice --
 ONLYOFFICE_ENABLED=false
 ONLYOFFICE_DOMAIN=office.example.com
-ONLYOFFICE_HTTP_BIND=127.0.0.1:8082
+ONLYOFFICE_HTTP_BIND=127.0.0.1:18081
 # Leave empty to generate a random 64-hex JWT secret on first install
 # (stored 0600 in /opt/nextcloud/.env).
 ONLYOFFICE_JWT_SECRET=

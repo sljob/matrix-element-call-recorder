@@ -163,9 +163,9 @@ IP `203.0.113.0/24` предназначен для административн
 
 Создаёт отдельный Docker Compose-проект Nextcloud, использующий существующий PostgreSQL Matrix. Скрипт создаёт отдельные базу `nextcloud` и пользователя `nextcloud`, подключает приложение к сети `element_default`, хранит данные в `/srv/nextcloud/data` и публикует приложение локально на `127.0.0.1:8081`.
 
-Перед внешним использованием требуется добавить маршрут `cloud.example.com` в существующий Traefik.
+Маршруты `cloud.example.com` (и `office.example.com`, если ONLYOFFICE включён) скрипт регистрирует автоматически в `/opt/element-stack/config/dynamic.yml` основного Traefik: entryPoint `secure`, TLS, loadBalancer на соответствующий контейнер. Отдельный фрагмент конфигурации Traefik не требуется.
 
-Для запуска требуются `NC_PG_PASSWORD` — пароль существующего PostgreSQL — и `NC_ADMIN_PASSWORD` — пароль администратора Nextcloud.
+Для запуска требуются `NC_PG_PASSWORD` — пароль роли `nextcloud` — и `NC_ADMIN_PASSWORD` — пароль администратора Nextcloud. Пароль суперпользователя `synapse` для административных SQL-команд скрипт берёт из `/opt/element-stack/config/secrets/postgres.password` (fallback — `POSTGRES_PASSWORD` в env контейнера `element-postgres-1`); в argv пароль не попадает.
 
 ONLYOFFICE запускается опционально отдельным контейнером. Для включения:
 
@@ -174,7 +174,7 @@ export ONLYOFFICE_ENABLED=true
 export ONLYOFFICE_DOMAIN=office.example.com
 ```
 
-Document Server будет доступен локально на `127.0.0.1:8082`. Его нужно опубликовать через Traefik под отдельным HTTPS-доменом и подключить в Nextcloud приложением `ONLYOFFICE`. Между Nextcloud и Document Server должен использоваться одинаковый JWT secret; он генерируется установщиком и хранится в `/opt/nextcloud/.env`.
+Document Server будет доступен локально на `127.0.0.1:18081`. Публичный HTTPS-маршрут `office.example.com` скрипт регистрирует в Traefik автоматически. Между Nextcloud и Document Server должен использоваться одинаковый JWT secret; он генерируется установщиком и хранится в `/opt/nextcloud/.env`.
 
 ONLYOFFICE не должен публиковаться напрямую без HTTPS и JWT.
 
@@ -190,9 +190,11 @@ ONLYOFFICE не должен публиковаться напрямую без 
 - создаёт отдельного пользователя PostgreSQL `authentik`;
 - запускает Authentik и Redis;
 - генерирует секретный ключ Authentik;
-- публикует Authentik только на localhost.
+- публикует Authentik только на localhost;
+- создаёт каталоги `media`, `custom-templates` и `certs` с владельцем `1000:1000` (иначе контейнер падает при миграции с `PermissionError: '/media/public'`);
+- регистрирует маршрут `auth.example.com` в `/opt/element-stack/config/dynamic.yml` основного Traefik (entryPoint `secure`, TLS).
 
-Для запуска требуется передать пароль существующего PostgreSQL через `AUTHENTIK_PG_PASSWORD`.
+Для запуска требуется передать пароль роли `authentik` через `AUTHENTIK_PG_PASSWORD`. Пароль суперпользователя `synapse` для административных SQL-команд скрипт берёт из `/opt/element-stack/config/secrets/postgres.password` (fallback — `POSTGRES_PASSWORD` в env контейнера); в argv пароль не попадает.
 
 После запуска необходимо настроить в Authentik OIDC-провайдеры для Matrix и Nextcloud.
 

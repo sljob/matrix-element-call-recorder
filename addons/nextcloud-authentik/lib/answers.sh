@@ -110,7 +110,11 @@ _expand() {
                 if [[ -n "${!name+x}" ]]; then
                     out+="${!name}"
                 else
-                    out+="$name"
+                    # Unknown $VAR stays literal, exactly like ${VAR} above and
+                    # like the main installer (installer/answers.py). The old
+                    # code appended only the name and dropped the '$', which
+                    # silently corrupted passwords like 'pa$$word'.
+                    out+="${BASH_REMATCH[0]}"
                 fi
                 (( i += ${#BASH_REMATCH[0]} ))
                 continue

@@ -63,5 +63,7 @@ for ip in $ALLOW_IPS; do
 done
 iptables -C DOCKER-USER -j RETURN 2>/dev/null || iptables -A DOCKER-USER -j RETURN
 
+# Persist the ruleset for the next boot; the directory may not exist yet.
+mkdir -p /etc/iptables
 iptables-save > /etc/iptables/rules.v4
 echo 'Rules applied. Test a new SSH session before closing the current one.'
